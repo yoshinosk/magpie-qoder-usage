@@ -1,0 +1,10 @@
+# credentials / local user data
+cookie.txt
+plugin-auth.json
+usage.jsonl
+usage.jsonl.*
+qoder-usage-imported.json
+data.json
+
+# dependencies
+node_modules/
