@@ -127,7 +127,7 @@ if (args.json) {
       `h：${t.命中率}（${t.命中率区间?.[0]} ~ ${t.命中率区间?.[1]}）`,
       `prompt token：${fmtYi(t.promptToken)}（${t.promptToken}）`,
       `总 token：${fmtYi(t.总token)}（${t.总token}）`,
-      `原始积分：${data.fees?.原始积分 ?? '-'}`,
+      `实付积分：${data.fees?.实付积分 ?? '-'}（计划内 ${data.fees?.计划内积分 ?? 0}）`,
     ]
       .filter(Boolean)
       .join('\n'),

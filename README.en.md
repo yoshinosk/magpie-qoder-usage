@@ -6,31 +6,17 @@
 [![Node.js](https://img.shields.io/badge/node-%3E%3D18-339933.svg)](https://nodejs.org/)
 [![GitHub](https://img.shields.io/badge/GitHub-magpie--qoder--usage-181717.svg)](https://github.com/yoshinosk/magpie-qoder-usage)
 
-Merge your Qoder usage **into Magpie's built-in Usage page** instead of adding yet another panel.
+This plugin handles Qoder usage for Magpie: it turns Qoder's credit spend and token usage into Magpie usage records, and ships usage, estimation and calibration tools for checking what Qoder actually consumed and how the spend breaks down.
 
 - **Reuses your existing Qoder login** — no second sign-in, no manual cookies;
-- **Imports local usage automatically** — a gateway hook reads `~/.qoder/projects` and `~/.qoder-cn/projects` and appends per-request records to Magpie's `usage.jsonl`;
+- **Imports local usage automatically** — a gateway hook reads per-request records from `~/.qoder/projects` and `~/.qoder-cn/projects` and appends them to Magpie's `usage.jsonl`;
 - **Groups by real sessions** — records carry no `source: "reported"`, so they appear in Usage → Overview / Requests / Sessions just like gateway calls, grouped by the actual Qoder session id;
-- **Ships token-inference tools** — derives prompt / output tokens from credits, with per-model multipliers and time-limited pricing;
+- **Ships token-inference tools** — reads prompt tokens directly from local `context_usage_ratio`, and falls back to paid credits only for API-only data; supports per-model multipliers and time-limited pricing;
 - **Local-first** — works without cookies and never uploads your data to a third party.
 
 > This is an unofficial community plugin. It is not affiliated with Qoder or Magpie. Qoder's APIs and local data formats may change at any time; please open an issue if something breaks.
 
-## Table of contents
-
-- [How it works](#how-it-works)
-- [Requirements](#requirements)
-- [Installation](#installation)
-- [Quick start](#quick-start)
-- [MCP tools](#mcp-tools)
-- [CLI (no agent involved)](#cli-no-agent-involved)
-- [Plugin options](#plugin-options)
-- [Credits ↔ token model](#credits--token-model)
-- [Data files, deduplication and migration](#data-files-deduplication-and-migration)
-- [FAQ](#faq)
-- [Privacy and security](#privacy-and-security)
-- [Development and contributing](#development-and-contributing)
-- [License](#license)
+**Contents**: [How it works](#how-it-works) · [Requirements](#requirements) · [Installation](#installation) · [Quick start](#quick-start) · [MCP tools](#mcp-tools) · [CLI](#cli) · [Plugin options](#plugin-options) · [Credits ↔ token model](#credits--token-model) · [Data, deduplication and migration](#data-deduplication-and-migration) · [FAQ](#faq) · [Privacy and security](#privacy-and-security) · [Development and contributing](#development-and-contributing)
 
 ## How it works
 
@@ -93,8 +79,6 @@ cd magpie-qoder-usage
 magpie plugin add .
 ```
 
-If this repository is later published to npm, you can install it by package name instead.
-
 Verify the installation:
 
 ```bash
@@ -127,17 +111,18 @@ Magpie exposes these on its MCP server at `/mcp/magpie/tools`, named `<plugin-sh
 | `magpie-qoder-usage_estimate` | Estimate prompt / output tokens from credits, h and output tokens; applies the historical multiplier when `model` is given |
 | `magpie-qoder-usage_calibrate` | Re-calibrate A/B/C from 3+ SSE probes; if probes used another model, pass `model` to normalize back to the Flash baseline |
 
+All three accept `format: markdown | json` (default `markdown`).
+
 ### `magpie-qoder-usage_usage`
 
 | Argument | Type | Default | Description |
 |---|---|---|---|
-| `days` | number | plugin option (30) | Window in days |
-| `basis` | `original` \| `credits` | `original` | Credits basis |
+| `days` | number | plugin option (30) | Window in days; `inputFile` is filtered by this window too |
+| `basis` | `original` \| `credits` | `credits` | Credits basis; token inference always uses paid credits, `original` only changes the list-price columns |
 | `includeLocal` | boolean | `true` | Scan local Qoder sessions to calibrate h |
 | `inputFile` | string | none | Offline mode: read a saved API JSON file |
 | `report` | boolean | `true` | Write to Magpie's `usage.jsonl` |
 | `modelFactors` | object | none | Override multipliers relative to Qwen3.8-Flash, e.g. `{"Qwen4-Max-Preview":4}` |
-| `format` | `markdown` \| `json` | `markdown` | Output format |
 
 ### `magpie-qoder-usage_estimate`
 
@@ -148,8 +133,8 @@ Magpie exposes these on its MCP server at `/mcp/magpie/tools`, named `<plugin-sh
 | `outputTokens` | number | `0` | Total output tokens |
 | `model` | string | none | Model name, e.g. `Qwen4-Max-Preview`; applies the multiplier for `at` |
 | `at` | ISO / millis | now | Request time, used to pick the multiplier during a limited-time discount |
-| `factor` | number | none | Explicit multiplier relative to Flash; takes precedence over `model` |
-| `format` | `markdown` \| `json` | `markdown` | Output format |
+| `modelFactor` | number | none | Explicit multiplier relative to Flash; takes precedence over `model` |
+| `factor` | number | none | Alias of `modelFactor` |
 
 ### `magpie-qoder-usage_calibrate`
 
@@ -157,7 +142,7 @@ Magpie exposes these on its MCP server at `/mcp/magpie/tools`, named `<plugin-sh
 |---|---|---|---|
 | `probes` | array | required | Probes: `{case?, prompt, cached?, completion, credits}` |
 | `model` | string | `Qwen3.8-Flash` | Model used for probes; credits are normalized back to Flash |
-| `format` | `markdown` \| `json` | `markdown` | Output format |
+| `at` | ISO / millis | now | Probe timestamp used to pick the multiplier in effect at that time |
 
 ### Using it from an agent
 
@@ -179,7 +164,7 @@ Call magpie-qoder-usage_calibrate with these 4 probes: ...
 
 > Calling a tool from an agent feeds the result into that agent's context, slightly increasing the next request's prompt tokens. To import data without touching agent usage, use the CLI below.
 
-## CLI (no agent involved)
+## CLI
 
 `refresh.mjs` runs the same logic as `magpie-qoder-usage_usage` and writes records to `usage.jsonl`. Because it goes through no model, it adds no requests, sessions or tokens to Magpie's usage.
 
@@ -238,7 +223,7 @@ magpie plugin options magpie-qoder-usage '{"autoImport": true, "intervalMinutes"
 | `days` | `30` | Default window in days |
 | `pageSize` | `200` | Page size |
 | `maxPages` | `50` | Maximum pages to fetch |
-| `basis` | `original` | `original` or `credits` |
+| `basis` | `credits` | `credits` (paid) or `original` (list price) |
 | `localDir` | auto | Read a single local dir; by default both `~/.qoder/projects` and `~/.qoder-cn/projects` |
 | `localDirs` | `[]` | Multiple dirs, see the example below |
 | `noLocal` | `false` | Set to `true` to skip local scanning |
@@ -257,16 +242,6 @@ magpie plugin options magpie-qoder-usage '{"autoImport": true, "intervalMinutes"
   "D:/qoder/projects",
   { "dir": "D:/qoder-cn/projects", "agent": "qoder-cn", "provider": "qoder-cn" }
 ]
-```
-
-Full example:
-
-```bash
-magpie plugin options magpie-qoder-usage '{
-  "autoImport": true,
-  "intervalMinutes": 5,
-  "defaultHitRate": 0.98
-}'
 ```
 
 > With the existing Qoder plugin signed in, `cookieFile` is unnecessary. Use it (or `inputFile`) only when detailed history is unreadable and you need token inference.
@@ -292,10 +267,19 @@ prompt = (credits / factor − C×out) / [A(1−h) + B·h]
 ```
 
 - `completion_tokens` already includes `reasoning_tokens`; do not add reasoning again;
-- output tokens cannot be uniquely derived from credits — only an empirical range is reported;
-- `h` is derived from local `context_usage_ratio`, falling back to `0.98`;
-- when small-output samples exist, `h` is derived directly from the observed input price;
-- models without a multiplier are treated as Flash (`factor=1`) and marked as approximate.
+- **prompt tokens come directly from local `context_usage_ratio × 1M`**; only API-only rows are inferred from paid credits;
+- `credits` is the discounted/paid amount and `original_credits` is the pre-discount list price. When inferring from `original_credits`, `factor` must be scaled by `original_credits / credits`; otherwise promo rows are overstated (e.g. Qwen4's 5× discount);
+- output tokens cannot be uniquely derived from credits. When local prompt is available, they are solved from the residual `credits − input cost` at that model's price; without a reliable price they are set to 0;
+- `h` is derived from the measured input price of small-output samples, falling back to `0.98`;
+- models with neither an official multiplier nor measured samples are marked uncalibrated; their output is excluded from token totals instead of being treated as Flash.
+
+### billable and cost
+
+Per Qoder's docs, `billable` tells whether a request counts toward the user's Credits usage; `credits` is the discounted amount and `original_credits` the list price.
+
+- Only `billable: true` requests count toward paid credits / cost;
+- `billable: false` rows are usually plan-included/free models; their credits are reference only, reported separately as plan-included credits and never written to the ledger's `cost`;
+- token stats still include those requests (they did consume model resources), but they incur no cost.
 
 ### Official reference multipliers
 
@@ -345,7 +329,7 @@ Effects:
 - `h` is derived from **Flash-equivalent credits**, or directly from the observed unit price when available;
 - `magpie-qoder-usage_estimate` accepts `model` (and optional `at`) to apply the multiplier in effect at that time.
 
-## Data files, deduplication and migration
+## Data, deduplication and migration
 
 ### What gets written
 

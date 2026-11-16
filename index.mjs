@@ -279,8 +279,10 @@ async function fetchHistories(config, headers, days, signal) {
   const startedAt = Date.now();
   let meta = {};
   let page = 1;
+  let pagesRead = 0;
 
   for (let i = 0; i < config.maxPages; i++) {
+    pagesRead += 1;
     const url = new URL(API_PATH, config.base);
     url.searchParams.set('page', String(page));
     url.searchParams.set('page_size', String(config.pageSize));
@@ -330,35 +332,51 @@ async function fetchHistories(config, headers, days, signal) {
     await new Promise((r) => setTimeout(r, 120));
   }
 
-  return { rows, meta, elapsedMs: Date.now() - startedAt, source: 'api' };
+  const total = Number(meta.total_size) || 0;
+  // 分页到上限但还有下一页 / 总数没收齐，必须在结果里提示，不能静默截断
+  const truncated = Boolean((total && rows.length < total) || (pagesRead >= config.maxPages && meta.next_page));
+  return {
+    rows,
+    meta,
+    elapsedMs: Date.now() - startedAt,
+    source: 'api',
+    truncated,
+    total: total || rows.length,
+  };
 }
 
 async function fetchForTool(config, directory, days, signal) {
   const existing = resolveQoderAuth(directory);
+  const agent = String(existing.key || '').startsWith('qoder-cn') ? 'qoder-cn' : 'qoder';
+  const provider = agent;
   if (existing.tokens.length) {
     let lastErr = null;
     // 现有 Qoder 插件的 deviceToken / access 先试 credits 历史
     for (const token of existing.tokens) {
       try {
-        return await fetchHistories(
+        const data = await fetchHistories(
           { ...config, base: existing.apiBase },
           authApiHeaders(token, existing.apiBase),
           days,
           signal,
         );
+        return { ...data, agent, provider, authKey: existing.key };
       } catch (err) {
         lastErr = err;
       }
     }
-    // 历史接口不接受现有登录时，再试可选的网页 Cookie
+    // 历史接口不接受现有登录时，再试可选的网页 Cookie。
+    // 注意 cookie 也可能属于 qoder-cn，base 要跟着现有登录走。
     try {
-      return await fetchHistories(config, apiHeaders(resolveCookie(config)), days, signal);
+      const cookieConfig = agent === 'qoder-cn' ? { ...config, base: existing.apiBase } : config;
+      const data = await fetchHistories(cookieConfig, apiHeaders(resolveCookie(cookieConfig)), days, signal);
+      return { ...data, agent, provider, authKey: existing.key };
     } catch {
       // 最后退到现有登录能读的额度接口
       for (const token of existing.tokens) {
         try {
           const env = await fetchQoderUsage(token, existing.openapi);
-          return { quotaOnly: true, quota: parseQoderUsage(env), authKey: existing.key, elapsedMs: 0 };
+          return { quotaOnly: true, quota: parseQoderUsage(env), authKey: existing.key, elapsedMs: 0, agent, provider };
         } catch (err) {
           lastErr = err;
         }
@@ -374,7 +392,8 @@ async function fetchForTool(config, directory, days, signal) {
     );
   }
   try {
-    return await fetchHistories(config, apiHeaders(resolveCookie(config)), days, signal);
+    const data = await fetchHistories(config, apiHeaders(resolveCookie(config)), days, signal);
+    return { ...data, agent: 'qoder', provider: 'qoder' };
   } catch (err) {
     throw new Error(
       [
@@ -469,12 +488,14 @@ function scanLocalUsage(dir, windowStart, windowEnd, signal, { hitRate = DEFAULT
       const model = rawModel || '(未知)';
       const prompt = ratio * CONTEXT_WINDOW;
       const credits = Number(usage.credits) || 0;
+      const original = Number(usage.original_credits) > 0 ? Number(usage.original_credits) : credits;
       const entrypoint = row.entrypoint || (row.message && row.message.entrypoint) || '';
       const sessionId = row.sessionId || (row.message && row.message.sessionId) || '';
       const requestId = usage.request_id || '';
       // 输出长度只用来挑「小输出」样本做单价实测，不参与 credits 计算
       const content = row.message && row.message.content;
       const outputChars = Array.isArray(content) ? JSON.stringify(content).length : 0;
+      const billable = usage.billable === false ? false : usage.billable === true ? true : null;
 
       result.messages += 1;
       result.ratioSum += ratio;
@@ -487,6 +508,8 @@ function scanLocalUsage(dir, windowStart, windowEnd, signal, { hitRate = DEFAULT
         model: rawModel,
         entrypoint,
         credits,
+        original,
+        billable,
         ratio,
         prompt,
         outputChars,
@@ -753,12 +776,14 @@ function makeFactorResolver({ modelFactors = {}, observed = null } = {}) {
       const rate = observed.rates.get(key)?.rate;
       if (rate > 0) {
         // 实测可能因为样本噪声偏离很多，夹一下避免离谱值污染整体
-        return clamp(rate / flashRate, 0.02, 60);
+        return clamp(rate / flashRate, 0.02, 400);
       }
     }
 
     const multiplier = modelMultiplier(model, ts);
-    return multiplier == null ? 1 : multiplier / BASE_MULTIPLIER;
+    // 没有官方倍率、也没有实测样本：返回 null，调用方把它当「未标定」处理，
+    // 不再假装它是 Flash（否则 Sonus 这类 157× Flash 的模型会被低估两个数量级）。
+    return multiplier == null ? null : multiplier / BASE_MULTIPLIER;
   };
 }
 
@@ -792,21 +817,28 @@ function hitRateFromInputRate(rate) {
  * 不代表每条消息固定扣除的 Credits」。实测 Qwen4 在 0.4× 下每 token 只比
  * Flash 贵 ~40%，而名义倍率是 4×。所以官方倍率只用于展示/兜底。
  */
-function estimateObservedRates(rows, { minSamples = 25, hitRate = DEFAULT_HIT_RATE } = {}) {
-  const buckets = new Map();
+function estimateObservedRates(rows, { minSamples = 8, minWideSamples = 3, hitRate = DEFAULT_HIT_RATE } = {}) {
+  const small = new Map();
+  const wide = new Map();
   for (const row of rows) {
     if (!(row.ratio > 0) || !(row.credits > 0)) continue;
+    const key = multiplierKey(row.model, row.ts);
+    // credits / ratio = credits per 1M prompt tokens（和 theoreticalInputRate 同单位）
+    if (!wide.has(key)) wide.set(key, []);
+    wide.get(key).push(row.credits / row.ratio);
+    // 小输出样本里几乎全是输入成本；样本不够时退回该模型的全量中位数
     if (row.outputChars > 400) continue;
     if (row.ratio > 0.95) continue;
-    const key = multiplierKey(row.model, row.ts);
-    if (!buckets.has(key)) buckets.set(key, []);
-    // credits / ratio = credits per 1M prompt tokens（和 theoreticalInputRate 同单位）
-    buckets.get(key).push(row.credits / row.ratio);
+    if (!small.has(key)) small.set(key, []);
+    small.get(key).push(row.credits / row.ratio);
   }
 
   const rates = new Map();
-  for (const [key, samples] of buckets) {
-    if (samples.length < minSamples) continue;
+  for (const [key, wideSamples] of wide) {
+    const smallSamples = small.get(key) || [];
+    const useSmall = smallSamples.length >= minSamples;
+    const samples = useSmall ? smallSamples : wideSamples;
+    if (samples.length < (useSmall ? minSamples : minWideSamples)) continue;
     samples.sort((a, b) => a - b);
     // 去掉两端各 10%，再取中位数与区间
     const lo = Math.floor(samples.length * 0.1);
@@ -818,6 +850,9 @@ function estimateObservedRates(rows, { minSamples = 25, hitRate = DEFAULT_HIT_RA
       low: trimmed[0],
       high: trimmed[trimmed.length - 1],
       samples: samples.length,
+      smallSamples: smallSamples.length,
+      // small：小输出样本实测；wide：样本不足时用该模型全部请求兜底
+      source: useSmall ? 'small' : 'wide',
     });
   }
 
@@ -843,6 +878,7 @@ function estimateObservedRates(rows, { minSamples = 25, hitRate = DEFAULT_HIT_RA
     observedFlashRateLow: flashSamples ? sumLow / flashSamples : null,
     observedFlashRateHigh: flashSamples ? sumHigh / flashSamples : null,
     minSamples,
+    minWideSamples,
   };
 }
 
@@ -855,7 +891,8 @@ function observedNotes(observed) {
     const [label, multiplier] = key.split('|');
     if (label === 'Qwen3.8-Flash') continue;
     const factor = value.rate / flash;
-    lines.push(`${label}（${multiplier}）实测 ${round(factor, 2)}× Flash，${value.samples} 条小输出样本`);
+    const how = value.source === 'wide' ? `，${value.samples} 条全量兜底` : `，${value.samples} 条小输出样本`;
+    lines.push(`${label}（${multiplier}）实测 ${round(factor, 2)}× Flash${how}`);
   }
   return lines;
 }
@@ -882,6 +919,9 @@ function multiplierNotes(rows, modelFactors = {}, observed = null) {
   const used = [];
   const overridden = [];
   const unknown = [];
+  const measuredLabels = new Set(
+    [...(observed?.rates instanceof Map ? observed.rates.keys() : [])].map((key) => String(key).split('|')[0]),
+  );
 
   for (const [label, entry] of byModel) {
     if (entry.override != null) {
@@ -889,7 +929,8 @@ function multiplierNotes(rows, modelFactors = {}, observed = null) {
       continue;
     }
     if (!entry.points.length) {
-      unknown.push(label);
+      // 有本地实测单价、只是没有官方倍率的模型，不算「无倍率」
+      if (!measuredLabels.has(label)) unknown.push(label);
       continue;
     }
     // 按时间先后取首尾倍率，调价区间才能按「旧 → 新」显示
@@ -905,7 +946,7 @@ function multiplierNotes(rows, modelFactors = {}, observed = null) {
 
   if (used.length) notes.push(`官方倍率：${used.join('、')}（以 Qwen3.8-Flash 0.1× 为标定基准）`);
   if (overridden.length) notes.push(`手动覆盖：${overridden.join('、')}`);
-  if (unknown.length) notes.push(`无倍率记录：${unknown.join('、')}，按 Qwen3.8-Flash 处理，结果仅供参考`);
+  if (unknown.length) notes.push(`无倍率记录：${unknown.join('、')}，未标定，输出不计入 token`);
 
   const measured = observedNotes(observed);
   if (measured.length) {
@@ -922,19 +963,26 @@ function multiplierNotes(rows, modelFactors = {}, observed = null) {
   return notes;
 }
 
-function pricePerCredit(rows, basis) {
-  const s = rows.reduce(
-    (acc, r) => {
-      acc.c += num(r.cost) || num(r.original_cost);
-      acc.o += num(r.original_cost);
-      acc.cr += num(r.credits) || num(r.original_credits);
-      acc.ocr += num(r.original_credits);
-      return acc;
-    },
-    { c: 0, o: 0, cr: 0, ocr: 0 },
-  );
-  if (s.ocr > 0 && s.o > 0) return round(s.o / s.ocr, 6);
-  if (s.cr > 0 && s.c > 0) return round(s.c / s.cr, 6);
+function pricePerCredit(rows, basis = 'credits') {
+  // billable=false 的行 cost 为 0，不能拿来平均单价
+  const billed = rows.filter((r) => r.billable !== false);
+  const paid = billed.filter((r) => num(r.cost) > 0 && num(r.credits) > 0);
+  const original = billed.filter((r) => num(r.original_cost) > 0 && num(r.original_credits) > 0);
+  if (basis === 'credits') {
+    if (paid.length) return round(paid.reduce((s, r) => s + num(r.cost), 0) / paid.reduce((s, r) => s + num(r.credits), 0), 6);
+    if (original.length)
+      return round(
+        original.reduce((s, r) => s + num(r.original_cost), 0) / original.reduce((s, r) => s + num(r.original_credits), 0),
+        6,
+      );
+  } else {
+    if (original.length)
+      return round(
+        original.reduce((s, r) => s + num(r.original_cost), 0) / original.reduce((s, r) => s + num(r.original_credits), 0),
+        6,
+      );
+    if (paid.length) return round(paid.reduce((s, r) => s + num(r.cost), 0) / paid.reduce((s, r) => s + num(r.credits), 0), 6);
+  }
   return null;
 }
 
@@ -954,6 +1002,7 @@ function groupBy(list, keyFn) {
         prompt: 0,
         cached: 0,
         uncached: 0,
+        out: 0,
         eff: 0,
         multiplier: null,
         multiplierText: null,
@@ -970,6 +1019,7 @@ function groupBy(list, keyFn) {
     g.prompt += row._prompt;
     g.cached += row._cached;
     g.uncached += row._uncached;
+    g.out += row._outTokens;
     g.eff += row._eff;
     if (row._multiplier != null) {
       if (g.multiplier == null) g.multiplier = { min: row._multiplier, max: row._multiplier };
@@ -1000,40 +1050,77 @@ function basisOf(row, basis) {
   return basis === 'credits' ? num(row.credits) : num(row.original_credits) || num(row.credits);
 }
 
+/** 实付 credits：没有 credits 字段时才回退到 original_credits。 */
+function paidCreditsOf(row) {
+  if (row && row.credits != null && Number.isFinite(Number(row.credits))) return num(row.credits);
+  return num(row?.original_credits);
+}
+
 function buildStats(rows, { basis, hitRate, outputTokens, modelFactors, observed = null }) {
   const outLow = Array.isArray(outputTokens) ? Number(outputTokens[0]) || 0 : Number(outputTokens) || 0;
   const outHigh = Array.isArray(outputTokens) ? Number(outputTokens[1]) || 0 : outLow;
   const outputMid = (outLow + outHigh) / 2;
-  const factorOf = makeFactorResolver({ modelFactors, observed });
-
-  const totalBasis = rows.reduce((s, row) => s + basisOf(row, basis), 0);
+  const factorOf = makeFactorResolver({ modelFactors, observed, hitRate });
+  const n = rows.length || 1;
 
   const enriched = rows.map((row) => {
-    const basisRaw = basisOf(row, basis);
+    const paid = paidCreditsOf(row);
+    const original = num(row.original_credits) || paid;
+    const basisRaw = basis === 'credits' ? paid : original;
+    // 折扣行的 original_credits 是原价，而 factor 是按实付 credits 标定的。
+    // 用原价反推时，factor 必须同步乘上 original/paid 的折扣比，否则会放大 5 倍。
+    const discount = paid > 0 && original > 0 ? original / paid : 1;
     const ts = toMs(row.time) || 0;
-    const factor = factorOf(row.model_category, ts);
-    const outShare = totalBasis > 0 ? basisRaw / totalBasis : 0;
-    const outTokens = outputMid * outShare;
-    const outputCost = PRICE.output * factor * outTokens;
-    const prompt = promptFromCredits(basisRaw, hitRate, outputCost, factor);
+    const paidFactor = factorOf(row.model_category, ts);
+    const factor = paidFactor == null ? null : basis === 'original' ? paidFactor * discount : paidFactor;
+
+    const promptExact =
+      row._promptExact != null && Number(row._promptExact) > 0 ? Number(row._promptExact) : null;
+
+    let prompt = 0;
+    let outTokens = 0;
+
+    if (factor == null) {
+      // 未标定模型：本地有 ratio 时 prompt 仍然精确；输出没有可靠单价，置 0。
+      prompt = promptExact || 0;
+      outTokens = 0;
+    } else if (promptExact != null) {
+      // 本地会话的 prompt 是直接量出来的（context_usage_ratio × 1M），不要再反推；
+      // 输出用「credits − 输入成本」的残差按该模型单价反解。
+      const inputCost = inputPricePerToken(hitRate, factor) * promptExact;
+      prompt = promptExact;
+      outTokens = Math.max(0, Math.round((basisRaw - inputCost) / (PRICE.output * factor)));
+    } else {
+      // 只有接口数据时，输出按条数平均给一个经验先验，再从 credits 反推 prompt。
+      outTokens = Math.round(outputMid / n);
+      const outputCost = PRICE.output * factor * outTokens;
+      prompt = promptFromCredits(basisRaw, hitRate, outputCost, factor);
+    }
+
     return {
       ...row,
       _ts: ts,
       _basis: basisRaw,
+      _paid: paid,
+      _original: original,
       _factor: factor,
+      _paidFactor: paidFactor,
       _multiplier: modelMultiplier(row.model_category, ts),
+      _promptExact: promptExact,
       _outTokens: outTokens,
       _prompt: prompt,
       _cached: prompt * hitRate,
       _uncached: prompt * (1 - hitRate),
-      _eff: factor > 0 ? basisRaw / (PRICE.uncachedInput * factor) : 0,
+      _eff: factor && factor > 0 ? basisRaw / (PRICE.uncachedInput * factor) : 0,
     };
   });
 
-  const times = enriched.map((r) => toMs(r.time)).filter(Boolean);
-  const durations = enriched.map((r) => Math.max(0, num(r.finish_at) - num(r.begin_at))).filter((d) => d > 0);
+  const times = enriched.map((r) => r._ts).filter(Boolean);
+  const durations = enriched
+    .map((r) => Math.max(0, toMs(r.finish_at) - toMs(r.begin_at)))
+    .filter((d) => d > 0);
 
-  const daily = groupBy(enriched, (r) => dayKeyOf(toMs(r.time) || Date.now())).sort((a, b) =>
+  const daily = groupBy(enriched, (r) => (r._ts ? dayKeyOf(r._ts) : '(未知时间)')).sort((a, b) =>
     a.key.localeCompare(b.key),
   );
   const totalOriginalCredits = daily.reduce((s, d) => s + d.originalCredits, 0);
@@ -1042,6 +1129,7 @@ function buildStats(rows, { basis, hitRate, outputTokens, modelFactors, observed
   }
 
   const totalPrompt = enriched.reduce((s, r) => s + r._prompt, 0);
+  const totalOut = enriched.reduce((s, r) => s + r._outTokens, 0);
   const totalEff = enriched.reduce((s, r) => s + r._eff, 0);
 
   const hMin = Math.min(HIT_RATE_BAND[0], hitRate);
@@ -1049,29 +1137,33 @@ function buildStats(rows, { basis, hitRate, outputTokens, modelFactors, observed
 
   const promptAt = (h, outTotal) =>
     enriched.reduce((s, r) => {
-      const outShare = totalBasis > 0 ? r._basis / totalBasis : 0;
-      const outputCost = PRICE.output * r._factor * outTotal * outShare;
+      if (r._promptExact != null) return s + r._promptExact;
+      if (r._factor == null) return s;
+      const outTokens = outTotal / n;
+      const outputCost = PRICE.output * r._factor * outTokens;
       return s + promptFromCredits(r._basis, h, outputCost, r._factor);
     }, 0);
 
   const samples = [];
   for (const h of [hMin, hMax]) for (const out of [outLow, outHigh]) samples.push(promptAt(h, out));
-  const promptMin = Math.min(...samples);
-  const promptMax = Math.max(...samples);
+  const promptMin = samples.length ? Math.min(...samples) : 0;
+  const promptMax = samples.length ? Math.max(...samples) : 0;
 
+  // 未标定 = 既没有实测倍率，也没有官方倍率；这些模型不参与 token 合计。
   const uncalibrated = [
-    ...new Set(
-      enriched
-        .filter((r) => r._multiplier == null && !findModelKey(modelFactors, r.model_category))
-        .map((r) => r.model_category || '(空)'),
-    ),
+    ...new Set(enriched.filter((r) => r._factor == null).map((r) => r.model_category || '(空)')),
   ];
 
   // 用本地实测单价的模型，输出里标出来，免得用户以为是套了官方倍率
-  const measured = observedNotes(observed);
-  const measuredModels = new Set(measured.map((line) => line.split('（')[0]));
+  const measuredModels = new Set(
+    [...(observed?.rates instanceof Map ? observed.rates.keys() : [])]
+      .map((key) => String(key).split('|')[0])
+      .filter((label) => label && label !== 'Qwen3.8-Flash'),
+  );
 
-  const sum = (key) => round(enriched.reduce((s, r) => s + num(r[key]), 0), 6);
+  const billed = enriched.filter((r) => r.billable !== false);
+  const plan = enriched.filter((r) => r.billable === false);
+  const sumOf = (list, key) => round(list.reduce((s, r) => s + num(r[key]), 0), 6);
 
   return {
     rows: enriched,
@@ -1090,12 +1182,15 @@ function buildStats(rows, { basis, hitRate, outputTokens, modelFactors, observed
         : null,
     },
     fees: {
-      实付积分: sum('credits'),
-      原始积分: sum('original_credits'),
-      实付金额: sum('cost'),
-      原始金额: sum('original_cost'),
-      免费记录数: enriched.filter((r) => r.kind !== 'Charged').length,
-      计费记录数: enriched.filter((r) => r.kind === 'Charged').length,
+      // 实付只算 billable=true；billable=false 是计划内/免费模型，credits 只是参考值
+      实付积分: sumOf(billed, 'credits'),
+      原始积分: sumOf(billed, 'original_credits'),
+      实付金额: sumOf(billed, 'cost'),
+      原始金额: sumOf(billed, 'original_cost'),
+      计划内积分: sumOf(plan, 'credits'),
+      计划内金额: sumOf(plan, 'original_cost'),
+      计费记录数: billed.filter((r) => num(r.credits) > 0).length,
+      免费记录数: plan.length + billed.filter((r) => num(r.credits) <= 0).length,
     },
     tokens: {
       口径: basis === 'credits' ? '实付积分' : '原始积分',
@@ -1105,11 +1200,9 @@ function buildStats(rows, { basis, hitRate, outputTokens, modelFactors, observed
       promptToken: Math.round(totalPrompt),
       promptToken区间: [Math.round(promptMin), Math.round(promptMax)],
       缓存命中token: Math.round(totalPrompt * hitRate),
-      输出token:
-        Math.round(outLow) === Math.round(outHigh)
-          ? Math.round(outLow)
-          : [Math.round(outLow), Math.round(outHigh)],
-      总token: Math.round(totalPrompt + outputMid),
+      输出token: Math.round(totalOut),
+      输出token区间: [Math.round(outLow), Math.round(outHigh)],
+      总token: Math.round(totalPrompt + totalOut),
       未标定模型: uncalibrated,
       实测折算模型: [...measuredModels],
       单价每积分美元: pricePerCredit(enriched, basis),
@@ -1317,7 +1410,20 @@ async function importUsageRecordsNow(records, { directory, logPath, stateFile } 
     for (const rid of readRids(state)) seen.add(rid);
   } else {
     for (const rid of readRids(legacyStatePath(dir))) seen.add(rid);
-    for (const rid of await scanLedgerRids(log)) seen.add(rid);
+    for (const rid of await scanLedgerRids(log)) if (rid.startsWith(USAGE_RID_PREFIX)) seen.add(rid);
+  }
+  // 上一轮可能 append 成功但 state 保存失败：state 的 mtime 会落在账本之后。
+  // 这时补扫一次账本，否则下一轮会把同一批 rid 再写进去（重复导入）。
+  if (existing && fs.existsSync(log)) {
+    try {
+      const logTime = fs.statSync(log).mtimeMs;
+      const stateTime = fs.statSync(state).mtimeMs;
+      if (logTime > stateTime) {
+        for (const rid of await scanLedgerRids(log)) if (rid.startsWith(USAGE_RID_PREFIX)) seen.add(rid);
+      }
+    } catch {
+      // 读不到 mtime 时保持原行为，不阻塞导入
+    }
   }
   const pending = [];
   for (const rec of records) {
@@ -1347,7 +1453,7 @@ function importUsageRecords(records, options) {
   return run;
 }
 
-function apiUsageRecordOf(row) {
+function apiUsageRecordOf(row, { agent = 'qoder', provider = 'qoder' } = {}) {
   const t = toMs(row.time);
   if (!t || !(Number(row._basis) > 0)) return null;
   const source = row.source || 'Qoder';
@@ -1374,11 +1480,11 @@ function apiUsageRecordOf(row) {
   const input = Math.max(0, Math.round(row._uncached || 0));
   const cached = Math.max(0, Math.round(row._cached || 0));
   const out = Math.max(0, Math.round(row._outTokens || 0));
-  const cost = Number(row.original_cost) || Number(row.cost) || 0;
+  const cost = Number(row.cost) || Number(row.original_cost) || 0;
   return {
     t: new Date(t).toISOString(),
-    agent: 'qoder',
-    provider: 'qoder',
+    agent,
+    provider,
     model,
     rid,
     in: input,
@@ -1387,7 +1493,7 @@ function apiUsageRecordOf(row) {
     cache_write: 0,
     reasoning: 0,
     status: 200,
-    ...(cost > 0 ? { cost } : {}),
+    ...(cost > 0 && row.billable !== false ? { cost } : {}),
     // The API history is operation-level and has no session id; a day is
     // the closest grouping it can offer.
     session: `qoder-api-${sourceTag}-${day}`,
@@ -1417,8 +1523,11 @@ function localUsageRecords(
     if (!t || !(r.prompt > 0) || !(r.credits >= 0)) continue;
     const label = MODEL_LABEL[r.model] || r.model || 'Qoder';
     const factor = factorOf(r.model || label, t);
-    const inputCost = inputPricePerToken(hitRate, factor) * r.prompt;
-    const output = Math.max(0, (r.credits - inputCost) / (PRICE.output * factor));
+    // 未标定模型没有可靠单价，输出宁可不写，也不要用 Flash 的单价硬算
+    const output =
+      factor != null && factor > 0
+        ? Math.max(0, (r.credits - inputPricePerToken(hitRate, factor) * r.prompt) / (PRICE.output * factor))
+        : 0;
     const rid = `qoder:${
       r.requestId ||
       crypto.createHash('sha1').update([r.ts, r.sessionId, r.model, r.credits].join('|')).digest('hex')
@@ -1438,28 +1547,45 @@ function localUsageRecords(
       cache_write: 0,
       reasoning: 0,
       status: 200,
-      ...(r.credits > 0 ? { cost: Number((r.credits * pricePerCredit).toFixed(6)) } : {}),
+      ...(r.billable !== false && r.credits > 0
+        ? { cost: Number((r.credits * pricePerCredit).toFixed(6)) }
+        : {}),
       session,
     });
   }
   return out;
 }
 
-function localRowsToApiRows(rows, pricePerCredit = 0.009523) {
+function localRowsToApiRows(rows, price = DEFAULT_PRICE_PER_CREDIT) {
+  // 报告可能按原价口径展示，但账本里的 cost 永远是实付；两个单价要分开传，
+  // 否则 basis=original 时「实付金额」会被原价单价抬高。
+  const paidPrice =
+    typeof price === 'object'
+      ? Number(price.paidPrice) || DEFAULT_PRICE_PER_CREDIT
+      : Number(price) || DEFAULT_PRICE_PER_CREDIT;
+  const originalPrice =
+    typeof price === 'object' ? Number(price.originalPrice) || paidPrice : paidPrice;
   return rows.map((r) => {
     const t = toMs(r.ts);
+    const paid = num(r.credits);
+    const original = num(r.original) || paid;
     return {
       time: t,
       begin_at: t,
       finish_at: t,
       source: r.entrypoint === 'cli' ? 'CLI' : 'Qoder',
       operation: 'Agent',
-      kind: r.credits > 0 ? 'Charged' : 'Not Charged',
-      credits: 0,
-      original_credits: r.credits,
+      kind: r.billable === false ? 'Not Charged' : paid > 0 ? 'Charged' : 'Not Charged',
+      // 本地行也要保留实付/原价两列，否则报告、账本、接口三套口径对不上
+      credits: paid,
+      original_credits: original,
+      billable: r.billable,
       model_category: MODEL_LABEL[r.model] || r.model || 'Qoder',
-      cost: 0,
-      original_cost: r.credits * pricePerCredit,
+      // billable=false 是计划内/免费模型，credits 只是参考值，不写入费用
+      cost: r.billable === false ? 0 : paid * paidPrice,
+      original_cost: original * originalPrice,
+      // 本地会话的 prompt 是直接量出来的，buildStats 优先用它，不再从 credits 反推
+      _promptExact: r.prompt,
     };
   });
 }
@@ -1474,35 +1600,47 @@ function formatUsageMarkdown(result) {
   lines.push('');
   const sourceText =
     result.source === 'api'
-      ? 'Qoder 接口'
+      ? result.tokenSource === 'local'
+        ? 'Qoder 接口（token 取本地会话）'
+        : 'Qoder 接口'
       : result.source === 'local'
         ? '本地 Qoder 会话'
         : `本地文件 ${result.file || ''}`;
   lines.push(`- 数据源：${sourceText}`);
   lines.push(`- 时间范围：${o.开始时间 || '-'} ~ ${o.结束时间 || '-'}，共 ${o.覆盖天数} 天`);
   lines.push(`- 记录数：${o.记录数}`);
+  if (result.truncated) lines.push('- 注意：接口分页已到上限，结果被截断，实际记录可能更多。');
   if (result.localOnly) {
     lines.push('- 说明：Qoder API 历史不可读，使用本地 Qoder 会话数据；额度见 Qoder 账号卡。');
   }
-  lines.push(`- 原始：${round(f.原始积分, 3)} 积分 / $${round(f.原始金额, 4)}`);
+  lines.push(`- 原始：${round(f.原始积分, 3)} 积分 / $${round(f.原始金额, 4)}（仅计费请求）`);
   lines.push(`- 实付：${round(f.实付积分, 3)} 积分 / $${round(f.实付金额, 4)}（计费 ${f.计费记录数} 条，免费 ${f.免费记录数} 条）`);
+  if (f.计划内积分 > 0) {
+    lines.push(`- 计划内：${round(f.计划内积分, 3)} 积分 / $${round(f.计划内金额, 4)}（billable=false，未计入实付）`);
+  }
   lines.push('');
 
   lines.push('## token 推断');
   lines.push('');
   lines.push(`- 口径：${t.口径}`);
   lines.push(`- 缓存命中率 h：${t.命中率}（区间 ${t.命中率区间[0]} ~ ${t.命中率区间[1]}）`);
-  const out = Array.isArray(t.输出token) ? `${fmtYi(t.输出token[0])} ~ ${fmtYi(t.输出token[1])}` : fmtYi(t.输出token);
+  const out = fmtYi(t.输出token);
+  const hasRange = t.输出token区间 && t.输出token区间[0] !== t.输出token区间[1];
+  const outRange = hasRange
+    ? `（经验区间 ${fmtYi(t.输出token区间[0])} ~ ${fmtYi(t.输出token区间[1])}${
+        t.输出token > t.输出token区间[1] ? '；按 credits 残差反解，高于经验区间' : ''
+      }）`
+    : '';
   lines.push(`- 等效未命中 token：${fmtYi(t.等效未命中token)}（${fmtInt(t.等效未命中token)}）`);
   lines.push(
     `- prompt token：${fmtYi(t.promptToken)}（${fmtInt(t.promptToken)}）；区间 ${fmtYi(t.promptToken区间[0])} ~ ${fmtYi(t.promptToken区间[1])}`,
   );
   lines.push(`- 缓存命中 token：${fmtYi(t.缓存命中token)}`);
-  lines.push(`- 输出 token：${out}`);
-  lines.push(`- 总 token：约 ${fmtYi(t.总token)}（prompt + 输出中点）`);
+  lines.push(`- 输出 token：${out}${outRange}`);
+  lines.push(`- 总 token：约 ${fmtYi(t.总token)}（prompt + 输出）`);
   if (t.单价每积分美元 != null) lines.push(`- 单价：1 积分 ≈ $${t.单价每积分美元}`);
   if (t.实测折算模型?.length) lines.push(`- 实测折算：${t.实测折算模型.join('、')}（用本地样本的真实单价，不是官方倍率）`);
-  if (t.未标定模型.length) lines.push(`- 注意：未标定模型 ${t.未标定模型.join('、')}，沿用 Qwen3.8-Flash 系数`);
+  if (t.未标定模型.length) lines.push(`- 注意：未标定模型 ${t.未标定模型.join('、')}，没有可靠单价，输出未计入 token 合计`);
   lines.push('');
 
   if (result.calibration) {
@@ -1513,9 +1651,15 @@ function formatUsageMarkdown(result) {
     if (c.本地消息数 != null) lines.push(`- 本地 usage 请求：${c.本地消息数}`);
     if (c.本地promptToken != null) lines.push(`- 本地 prompt：${fmtYi(c.本地promptToken)}`);
     if (c.本地credits != null) {
+      const localPaid =
+        c.本地实付credits != null ? `（实付 ${round(c.本地实付credits, 4)}）` : '';
       const flash =
-        c.本地Flash等效credits != null ? `（Flash 等效 ${round(c.本地Flash等效credits, 4)}）` : '';
-      lines.push(`- 本地 credits：${round(c.本地credits, 4)}${flash}；接口 credits：${round(c.接口credits, 4)}`);
+        c.本地Flash等效credits != null ? `；Flash 等效 ${round(c.本地Flash等效credits, 4)}` : '';
+      const api = c.接口credits != null ? `；接口 ${round(c.接口credits, 4)}` : '';
+      const apiPaid =
+        c.接口实付credits != null ? `（实付 ${round(c.接口实付credits, 4)}）` : '';
+      const apiOrig = c.接口原始credits != null ? `（原价 ${round(c.接口原始credits, 4)}）` : '';
+      lines.push(`- 本地 credits：${round(c.本地credits, 4)}${localPaid}${flash}${api}${apiPaid}${apiOrig}`);
     }
     if (c.覆盖率 != null) {
       lines.push(`- 覆盖率：${c.覆盖率}` + (c.覆盖率FlashOnly != null ? `；Flash 等效：${c.覆盖率FlashOnly}` : ''));
@@ -1572,7 +1716,7 @@ function formatUsageMarkdown(result) {
     lines.push('');
   }
 
-  lines.push('> prompt token 已扣除 `C×out`；输出 token 是经验区间，单条不可解。');
+  lines.push('> prompt token 已扣除 `C×out`；输出 token 由「credits − 输入成本」逐请求反解，不是经验区间；未标定模型输出为 0。');
   return lines.join('\n');
 }
 
@@ -1591,7 +1735,15 @@ function formatQuotaMarkdown(result) {
     lines.push('| 额度 | 已用 | 重置 |');
     lines.push('|---|---:|---|');
     for (const w of q.windows) {
-      lines.push(`| ${w.name} | ${w.used != null ? `${round(w.used, 1)}%` : '-'} | ${w.resetsAt || '-'} |`);
+      // display 与 Qoder 账号卡同一口径（used / total unit），比只给百分比好核对；
+      // 「0 credits left」这种没有 total 的窗口不补百分比，免得写成「0 credits left（100%）」
+      const pct = w.used != null && w.limit != null ? `${round(w.used, 1)}%` : '';
+      const usedCell = w.display ? (pct ? `${w.display}（${pct}）` : w.display) : pct || '-';
+      lines.push(`| ${w.aside ? `${w.name}（分池）` : w.name} | ${usedCell} | ${w.resetsAt || '-'} |`);
+    }
+    if (q.windows.some((w) => w.aside)) {
+      lines.push('');
+      lines.push('> 「Total credits」是套餐、加购与共享包依次消耗后的合计，与 Qoder 账号卡一致；标「分池」的是同一批额度的明细。');
     }
   }
   lines.push('');
@@ -1633,7 +1785,7 @@ function normalizeConfig(options = {}) {
     days: Number(options.days) || 30,
     pageSize: Math.max(1, Math.min(1000, Number(options.pageSize) || 200)),
     maxPages: Math.max(1, Number(options.maxPages) || 50),
-    basis: options.basis === 'credits' ? 'credits' : 'original',
+    basis: options.basis === 'original' ? 'original' : 'credits',
     // Empty: both ~/.qoder/projects and ~/.qoder-cn/projects are read.
     localDir: options.localDir || '',
     localDirs: Array.isArray(options.localDirs) ? options.localDirs : [],
@@ -1665,7 +1817,11 @@ export const QoderUsagePlugin = async (input, options = {}) => {
           type: 'object',
           properties: {
             days: { type: 'number', description: '最近多少天，默认使用插件选项（30）' },
-            basis: { type: 'string', enum: ['original', 'credits'], description: '积分口径，默认 original' },
+            basis: {
+              type: 'string',
+              enum: ['original', 'credits'],
+              description: '积分口径，默认 credits（实付）；original 用原价反推，内部会按折扣比折算，token 结果应与实付一致',
+            },
             includeLocal: {
               type: 'boolean',
               description: '是否扫描本地 ~/.qoder/projects 和 ~/.qoder-cn/projects 校准 h，默认 true',
@@ -1686,7 +1842,8 @@ export const QoderUsagePlugin = async (input, options = {}) => {
         },
         async execute(args = {}, ctx = {}) {
           const days = Number(args.days) || config.days;
-          const basis = args.basis === 'credits' ? 'credits' : config.basis;
+          const basis =
+            args.basis === 'credits' || args.basis === 'original' ? args.basis : config.basis;
           const includeLocal = args.includeLocal !== false && !config.noLocal;
           const report = args.report !== false && config.reportToUsage;
           const modelFactors = { ...config.modelFactors, ...(args.modelFactors || {}) };
@@ -1762,6 +1919,10 @@ export const QoderUsagePlugin = async (input, options = {}) => {
                   本地消息数: localOnly.messages,
                   本地promptToken: Math.round(localOnly.promptTokens),
                   本地credits: round(localOnly.creditsSum, 4),
+                  本地实付credits: round(
+                    localOnly.rows.reduce((s, r) => s + (r.billable === false ? 0 : r.credits), 0),
+                    4,
+                  ),
                   本地Flash等效credits: round(localOnly.flashCreditsSum, 4),
                   反解命中率: round(hitRate, 4),
                   反解命中率区间:
@@ -1794,8 +1955,16 @@ export const QoderUsagePlugin = async (input, options = {}) => {
             return args.format === 'json' ? JSON.stringify(result, null, 2) : formatQuotaMarkdown(result);
           }
 
-          const rows = fetched.rows || [];
-          if (!rows.length) throw new Error('没有可统计的记录');
+          let rows = fetched.rows || [];
+          // inputFile 也要遵守 days：离线 JSON 里可能装了几十天，不能原样全算
+          if (args.inputFile && days > 0) {
+            const cutoff = Date.now() - days * 864e5;
+            rows = rows.filter((r) => {
+              const t = toMs(r.time);
+              return t ? t >= cutoff : true;
+            });
+          }
+          if (!rows.length) throw new Error(`最近 ${days} 天没有可统计的记录`);
 
           const times = rows.map((r) => toMs(r.time)).filter(Boolean);
           const windowStart = times.length ? Math.min(...times) : Date.now() - days * 864e5;
@@ -1807,97 +1976,132 @@ export const QoderUsagePlugin = async (input, options = {}) => {
               })
             : null;
 
-          const apiBasis = rows.reduce((s, r) => s + basisOf(r, basis), 0);
+          // 覆盖率看「全部 credits」（含免费模型的参考值），它衡量的是本地数据是否完整；
+          // 实付只算 billable=true，两者不要混在同一个字段里。
+          const apiAllCredits = rows.reduce((s, r) => s + paidCreditsOf(r), 0);
+          const apiBilledCredits = rows.reduce(
+            (s, r) => s + (r.billable === false ? 0 : paidCreditsOf(r)),
+            0,
+          );
+          const apiOriginalBasis = rows.reduce((s, r) => s + num(r.original_credits), 0);
           // 接口记录的 credits 已按各模型倍率计价；折算成 Flash 等效才能和 A/B/C 对齐
-          const apiFactorOf = makeFactorResolver({ modelFactors, observed: local?.observed });
-          const apiFlashBasis = rows.reduce((s, r) => {
+          const apiFactorOf = makeFactorResolver({
+            modelFactors,
+            observed: local?.observed,
+            hitRate: config.defaultHitRate,
+          });
+          const apiFlashPaid = rows.reduce((s, r) => {
             const f = apiFactorOf(r.model_category, toMs(r.time));
-            const b = basisOf(r, basis);
-            return s + (f > 0 ? b / f : b);
+            const paid = paidCreditsOf(r);
+            return s + (f && f > 0 ? paid / f : paid);
           }, 0);
 
-          let hitRate = null;
+          let hitRate = config.defaultHitRate;
           let calibration = null;
+          let coverage = null;
+          let coverageOk = false;
+          let derivedLow = null;
+          let derivedHigh = null;
 
           if (local && local.messages > 0) {
-            // h 只能用「Flash 等效 credits」反解，否则 Qwen4 之类的高倍率模型会把 h 拉偏
             const localFlashCredits = local.flashCreditsSum;
-            const coverage = apiBasis > 0 ? local.creditsSum / apiBasis : 0;
+            coverage = apiAllCredits > 0 ? local.creditsSum / apiAllCredits : 1;
+            coverageOk = coverage >= 0.5 && coverage <= 1.6;
 
-            // 优先用实测的 Flash 输入单价直接反解 h（不依赖输出 token 假设）
-            const observedH = hitRateFromInputRate(local.observed?.observedFlashRate);
             const outLow = config.outputPerMessage[0] * local.messages;
             const outHigh = config.outputPerMessage[1] * local.messages;
             const outMid = (outLow + outHigh) / 2;
+            const observedH = hitRateFromInputRate(local.observed?.observedFlashRate);
             const derived = observedH ?? deriveHitRate(local.promptTokens, localFlashCredits, outMid);
             // 单价越高 → h 越低，所以区间的上下界要反着取
-            const observedHLow = hitRateFromInputRate(local.observed?.observedFlashRateHigh);
-            const observedHHigh = hitRateFromInputRate(local.observed?.observedFlashRateLow);
-            const derivedLow = observedHLow ?? deriveHitRate(local.promptTokens, localFlashCredits, outLow);
-            const derivedHigh = observedHHigh ?? deriveHitRate(local.promptTokens, localFlashCredits, outHigh);
+            derivedLow =
+              hitRateFromInputRate(local.observed?.observedFlashRateHigh) ??
+              deriveHitRate(local.promptTokens, localFlashCredits, outLow);
+            derivedHigh =
+              hitRateFromInputRate(local.observed?.observedFlashRateLow) ??
+              deriveHitRate(local.promptTokens, localFlashCredits, outHigh);
 
-            if (coverage >= 0.5 && coverage <= 1.6 && derived != null) {
-              hitRate = derived;
-              const usedObservedFlash = local.observed?.observedFlashRate > 0;
-              calibration = {
-                方法: usedObservedFlash
-                  ? '本地小输出样本实测输入单价（反解 h）'
-                  : '本地 ratio 反解（窗口内无 Flash 样本，基准用理论单价）',
-                本地消息数: local.messages,
-                本地promptToken: Math.round(local.promptTokens),
-                本地credits: round(local.creditsSum, 4),
-                本地Flash等效credits: round(localFlashCredits, 4),
-                接口credits: round(apiBasis, 4),
-                覆盖率: round(coverage, 3),
-                接口FlashCredits: round(apiFlashBasis, 4),
-                覆盖率FlashOnly: apiFlashBasis > 0 ? round(localFlashCredits / apiFlashBasis, 3) : null,
-                反解命中率: round(derived, 4),
-                反解命中率区间:
-                  derivedLow != null && derivedHigh != null
-                    ? [round(derivedLow, 4), round(derivedHigh, 4)]
-                    : null,
-              };
-            } else if (coverage > 0) {
-              calibration = {
-                方法: '跳过（本地/接口 credits 覆盖率不符）',
-                本地消息数: local.messages,
-                本地promptToken: Math.round(local.promptTokens),
-                本地credits: round(local.creditsSum, 4),
-                本地Flash等效credits: round(localFlashCredits, 4),
-                接口credits: round(apiBasis, 4),
-                覆盖率: round(coverage, 3),
-                接口FlashCredits: round(apiFlashBasis, 4),
-                覆盖率FlashOnly: apiFlashBasis > 0 ? round(localFlashCredits / apiFlashBasis, 3) : null,
-              };
-            }
+            if (coverageOk && derived != null) hitRate = derived;
+
+            const method = !coverageOk
+              ? '跳过（本地/接口实付 credits 覆盖率不符）'
+              : local.observed?.observedFlashRate
+                ? '本地小输出样本实测输入单价（反解 h）'
+                : '本地 ratio 反解（窗口内无 Flash 样本，基准用理论单价）';
+
+            calibration = {
+              方法: method,
+              本地消息数: local.messages,
+              本地promptToken: Math.round(local.promptTokens),
+              本地credits: round(local.creditsSum, 4),
+              本地实付credits: round(
+                local.rows.reduce((s, r) => s + (r.billable === false ? 0 : r.credits), 0),
+                4,
+              ),
+              本地Flash等效credits: round(localFlashCredits, 4),
+              接口credits: round(apiAllCredits, 4),
+              接口实付credits: round(apiBilledCredits, 4),
+              接口原始credits: round(apiOriginalBasis, 4),
+              覆盖率: round(coverage, 3),
+              接口FlashCredits: round(apiFlashPaid, 4),
+              覆盖率FlashOnly: apiFlashPaid > 0 ? round(localFlashCredits / apiFlashPaid, 3) : null,
+              ...(coverageOk && derived != null
+                ? {
+                    反解命中率: round(derived, 4),
+                    反解命中率区间:
+                      derivedLow != null && derivedHigh != null
+                        ? [round(derivedLow, 4), round(derivedHigh, 4)]
+                        : null,
+                  }
+                : {}),
+            };
           }
 
-          if (hitRate == null) hitRate = config.defaultHitRate;
+          // 账本 cost 始终用实付单价；basis=original 只影响展示列。
+          const paidPrice = pricePerCredit(rows, 'credits') || DEFAULT_PRICE_PER_CREDIT;
+          const originalPrice = pricePerCredit(rows, 'original') || paidPrice;
+          // 本地覆盖率正常时，报告与账本都用本地逐请求数据：prompt 是量出来的，
+          // 不再从 credits 反推，这样报告和 usage.jsonl 才是同一套数。
+          const localStats =
+            local && local.rows?.length && coverageOk
+              ? localRowsToApiRows(local.rows, { paidPrice, originalPrice })
+              : null;
+          const statsRows = localStats || rows;
 
           let outputTokens;
-          if (local && local.messages > 0) {
+          if (localStats) {
             outputTokens = [
-              local.messages * config.outputPerMessage[0],
-              local.messages * config.outputPerMessage[1],
+              localStats.length * config.outputPerMessage[0],
+              localStats.length * config.outputPerMessage[1],
             ];
           } else {
-            // 没有本地数据时，用 Flash 等效 credits 估输出区间，避免高倍率模型把输出放大
-            const basePrompt = apiFlashBasis * promptPerCredit(hitRate, 1);
+            // 没有可用的本地数据时，用 Flash 等效 credits 估输出区间，避免高倍率模型把输出放大
+            const basePrompt = apiFlashPaid * promptPerCredit(hitRate, 1);
             outputTokens = [basePrompt * 0.0007, basePrompt * 0.006];
           }
 
-          const stats = buildStats(rows, { basis, hitRate, outputTokens, modelFactors, observed: local?.observed });
+          const stats = buildStats(statsRows, {
+            basis,
+            hitRate,
+            outputTokens,
+            modelFactors,
+            observed: local?.observed,
+          });
 
           let imported = null;
           if (report) {
-            const records = local?.rows?.length
+            // 账本必须和报告同源：报告用本地就写本地逐请求，报告用接口就写接口操作级，
+            // 不再出现「报告算一套、账本写另一套」。
+            const records = localStats
               ? localUsageRecords(local.rows, {
                   hitRate,
-                  pricePerCredit: stats.tokens.单价每积分美元 || DEFAULT_PRICE_PER_CREDIT,
+                  pricePerCredit: paidPrice,
                   modelFactors,
                   observed: local.observed,
                 })
-              : stats.rows.map(apiUsageRecordOf).filter(Boolean);
+              : stats.rows
+                  .map((r) => apiUsageRecordOf(r, { agent: fetched.agent, provider: fetched.provider }))
+                  .filter(Boolean);
             if (records.length) {
               try {
                 imported = await importUsageRecords(records, { directory, logPath: config.usageLog || '' });
@@ -1909,6 +2113,9 @@ export const QoderUsagePlugin = async (input, options = {}) => {
 
           const result = {
             source: fetched.source,
+            tokenSource: localStats ? 'local' : 'api',
+            apiCoverage: coverage,
+            truncated: fetched.truncated === true,
             file: fetched.file || null,
             elapsedMs: fetched.elapsedMs,
             days,
@@ -1924,9 +2131,11 @@ export const QoderUsagePlugin = async (input, options = {}) => {
             calibration,
             imported,
             说明: [
+              localStats
+                ? '本报告和 usage.jsonl 都用本地逐请求数据：prompt 来自 context_usage_ratio × 1M，不再从 credits 反推。'
+                : '本地数据不足，prompt 由实付 credits 反推；这是估算值，不是会话实测值。',
               '等效未命中 token = 积分 / A，不依赖 h，但仍依赖 A 的标定。',
-              'prompt token = (积分 − C×输出) / (A(1-h) + B·h)，已扣除输出折算。',
-              '输出 token 无法由 credits 唯一反解，只能按经验区间估计。',
+              '输出 token 按该模型单价从「credits − 输入成本」反解；未标定模型输出置 0，不假装是 Flash。',
               'imported 表示已写入 Magpie 的 usage.jsonl，会合计到用量页的概况、请求和会话。',
             ],
           };
@@ -1956,6 +2165,10 @@ export const QoderUsagePlugin = async (input, options = {}) => {
               type: 'number',
               description: '直接指定相对 Qwen3.8-Flash 的价格倍数，优先于 model',
             },
+            factor: {
+              type: 'number',
+              description: 'modelFactor 的别名（兼容 README 里的 factor）',
+            },
             format: { type: 'string', enum: ['markdown', 'json'], description: '返回格式，默认 markdown' },
           },
           required: ['credits'],
@@ -1968,9 +2181,10 @@ export const QoderUsagePlugin = async (input, options = {}) => {
           const outputTokens = Math.max(0, Number(args.outputTokens) || 0);
           const at = args.at ? toMs(args.at) || Date.now() : Date.now();
           const multiplier = args.model ? modelMultiplier(args.model, at) : null;
+          const factorInput = Number(args.modelFactor ?? args.factor);
           const factor =
-            Number(args.modelFactor) > 0
-              ? Number(args.modelFactor)
+            factorInput > 0
+              ? factorInput
               : multiplier != null
                 ? multiplier / BASE_MULTIPLIER
                 : 1;
@@ -2009,7 +2223,7 @@ export const QoderUsagePlugin = async (input, options = {}) => {
             `- 未命中 token：${fmtYi(result.未命中token)}`,
             `- 输出折算积分：${result.输出折算积分}`,
             `- 总 token：约 ${fmtYi(result.总token)}`,
-            ...(args.model && !(Number(args.modelFactor) > 0)
+            ...(args.model && !(factorInput > 0)
               ? [
                   '',
                   '> 这里用的是官方「Credits 用量参考系数」，它只用于横向比较，不代表逐 token 的严格倍数。',
@@ -2047,6 +2261,10 @@ export const QoderUsagePlugin = async (input, options = {}) => {
               type: 'string',
               description: '探针使用的模型，默认 Qwen3.8-Flash；给了会按倍率把 credits 折算成 Flash 等效',
             },
+            at: {
+              type: 'string',
+              description: '探针请求时间（ISO 或毫秒），用于取当时的限时倍率；默认现在',
+            },
             format: { type: 'string', enum: ['markdown', 'json'], description: '返回格式，默认 markdown' },
           },
           required: ['probes'],
@@ -2054,7 +2272,9 @@ export const QoderUsagePlugin = async (input, options = {}) => {
         },
         async execute(args = {}) {
           const model = args.model || 'Qwen3.8-Flash';
-          const factor = makeFactorResolver()(model, Date.now());
+          const at = args.at ? toMs(args.at) || Date.now() : Date.now();
+          // 探针可能是在促销期跑的：按探针当时的倍率折算，而不是按调用这一刻
+          const factor = makeFactorResolver({ modelFactors: config.modelFactors })(model, at) ?? 1;
           const probes = (args.probes || []).map((p) => ({
             ...p,
             credits: factor > 0 ? Number(p.credits) / factor : Number(p.credits),
@@ -2085,5 +2305,6 @@ export const _qoderUsage = {
   importUsageRecords,
   usageLogPath,
   importedStatePath,
+  formatQuotaMarkdown,
 };
 

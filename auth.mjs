@@ -73,70 +73,109 @@ export async function fetchQoderUsage(token, openapi = 'https://openapi.qoder.sh
   return await res.json();
 }
 
+// RFC3339 是 Qoder 把时间写成文本时的格式；别的写法按秒/毫秒的 epoch 读，
+// 与 packages/qoder 的 when 一致。
+const RFC3339 = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?(Z|[+-]\d\d:\d\d)$/i;
+
 function when(v) {
-  if (typeof v === 'string' && v.trim()) {
-    const t = Date.parse(v);
-    if (!Number.isNaN(t)) return new Date(t).toISOString();
-    const n = Number(v);
-    if (Number.isFinite(n) && n > 0) return new Date(n < 1e12 ? n * 1000 : n).toISOString();
-  }
-  if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
-    return new Date(v < 1e12 ? v * 1000 : v).toISOString();
-  }
-  return undefined;
+  if (typeof v === 'string' && RFC3339.test(v) && !Number.isNaN(Date.parse(v))) return new Date(v).toISOString();
+  const n = typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v.trim()) : NaN;
+  if (!Number.isFinite(n) || n <= 0) return undefined;
+  return new Date(Math.trunc(n < 1e12 ? n * 1000 : n)).toISOString();
 }
 
-function fmt(n) {
-  return Number.isInteger(n) ? String(n) : Number(n).toFixed(2).replace(/\.?0+$/, '');
+// gfmt 取自 packages/qoder（它的 index.mjs）：平常就是数字本身，只在两端
+// 极端值上用指数，这样同一个池在这里和账号卡上读出来一样。
+function gfmt(n) {
+  const [m, e] = Number(n).toExponential().split('e');
+  const x = Number(e);
+  if (x < -4 || x >= 6) return `${m}e${x < 0 ? '-' : '+'}${String(Math.abs(x)).padStart(2, '0')}`;
+  return String(n);
 }
 
-/** 解析 /sash/api/v2/me/usage 的 qoderUsage 额度。 */
+// SPENT_IN_TURN 是 Qoder「依次消耗」的三个池：套餐 credits、账号自己的
+// 加购 credits、团队共享的 credits（先到期先用）。packages/qoder 也把它们
+// 算成一个数，所以套餐用光但还有加购，不算账号用光。
+const SPENT_IN_TURN = new Set(['Credits', 'Add-on credits', 'Shared credits']);
+
+/**
+ * 解析 /sash/api/v2/me/usage 的 qoderUsage 额度。
+ *
+ * 逐字段对齐 @magpie-community/opencode-qoder-auth 的 parseUsage
+ * （packages/qoder/index.mjs）：同样的池、同样的合计、同样的 resetsAt 规则，
+ * 所以这里显示的额度与「供应商」页的 Qoder 账号卡一致。
+ * 唯一差别：notModels（哪些模型不占额度）要用线上模型列表才算得出，这里
+ * 不读列表，所以不标注。
+ */
 export function parseQoderUsage(env) {
   if (env?.displayMode === 'enterprise') return { plan: 'Enterprise', windows: [] };
   const u = env?.qoderUsage;
-  if (!u || typeof u !== 'object' || Array.isArray(u)) {
+  // 只有 displayMode "qoder" 才带 qoderUsage；别的模式是「没读到额度」，不是 0
+  if (env?.displayMode !== 'qoder' || !u || typeof u !== 'object' || Array.isArray(u)) {
     return { error: 'Qoder 没有返回额度数据', windows: [] };
   }
   const field = (a, b) => (u[a] !== undefined ? u[a] : u[b]);
+  const num = (v) => v === undefined || v === null || typeof v === 'number';
+  const str = (v) => v === undefined || v === null || typeof v === 'string';
+  const out = { windows: [] };
+  const plan = field('userType', 'user_type');
+  if (typeof plan === 'string') out.plan = plan;
   const until = when(field('expiresAt', 'expires_at'));
-  const windows = [];
+  if (until) out.until = until;
+  const turn = [];
   const add = (b, name) => {
-    if (!b || typeof b !== 'object' || Array.isArray(b)) return;
-    const total = Number(b.total ?? b.cap ?? 0);
-    const usedRaw = b.used != null ? Number(b.used) : b.remaining != null ? total - Number(b.remaining) : NaN;
-    if (!(total > 0) || !Number.isFinite(usedRaw) || usedRaw < 0) return;
-    const used = Math.min(usedRaw, total);
-    const unit = String(b.unit || 'credits');
-    windows.push({
+    if (b === null || typeof b !== 'object' || Array.isArray(b)) return;
+    if (![b.total, b.cap, b.used, b.remaining].every(num) || !str(b.name) || !str(b.unit)) return;
+    const total = b.total ?? b.cap;
+    if (total == null || total <= 0 || (b.used == null && b.remaining == null)) return;
+    const used = b.used != null ? b.used : total - b.remaining;
+    if (used < 0) return;
+    const unit = b.unit || 'credits';
+    const w = {
       name: b.name || name,
       used: Math.min(100, (100 * used) / total),
-      display: `${fmt(used)} / ${fmt(total)} ${unit}`,
+      display: `${gfmt(used)} / ${gfmt(total)} ${unit}`,
       amount: used,
       limit: total,
       unit,
-      ...(until ? { resetsAt: until } : {}),
-    });
+    };
+    // 套餐的 credits 随套餐重置；加购/共享包不随它重置，所以只有这一池挂 resetsAt
+    if (name === 'Credits' && until) w.resetsAt = until;
+    out.windows.push(w);
+    if (SPENT_IN_TURN.has(name)) turn.push({ w, used: Math.min(used, total), total, unit });
   };
   add(field('userQuota', 'user_quota'), 'Credits');
   add(field('addOnQuota', 'add_on_quota'), 'Add-on credits');
   add(field('orgResourcePackage', 'org_resource_package'), 'Shared credits');
-  if (windows.length === 0) {
-    const zero = (b) => b && typeof b === 'object' && !Array.isArray(b) && (b.total ?? b.cap) === 0;
+  // 一个合计：只在三池同单位时给，各池标 aside 留在旁边
+  if (turn.length > 1 && turn.every((p) => p.unit === turn[0].unit)) {
+    const used = turn.reduce((a, p) => a + p.used, 0);
+    const total = turn.reduce((a, p) => a + p.total, 0);
+    for (const p of turn) p.w.aside = true;
+    const sum = {
+      name: 'Total credits',
+      used: Math.min(100, (100 * used) / total),
+      display: `${gfmt(used)} / ${gfmt(total)} ${turn[0].unit}`,
+      amount: used,
+      limit: total,
+      unit: turn[0].unit,
+    };
+    if (until && turn.some((p) => p.w.resetsAt)) sum.resetsAt = until;
+    out.windows.unshift(sum);
+  }
+  const dedicated = field('dedicatedResourcePackages', 'dedicated_resource_packages');
+  for (const b of Array.isArray(dedicated) ? dedicated : []) add(b, 'Dedicated credits');
+  // 0/0 的池：Qoder 客户端把它算成「没有额度了」，不写就是一条额度都不显示
+  if (out.windows.length === 0) {
+    const zero = (b) => b !== null && typeof b === 'object' && !Array.isArray(b) && (b.total ?? b.cap) === 0;
     const pools = [
       field('userQuota', 'user_quota'),
       field('addOnQuota', 'add_on_quota'),
       field('orgResourcePackage', 'org_resource_package'),
     ];
-    if (pools.some(zero)) {
-      windows.push({ name: 'Credits', used: 100, display: '0 credits left', amount: 0, limit: 0, unit: 'credits' });
-    }
+    if (pools.some(zero)) out.windows.push({ name: 'Credits', used: 100, display: '0 credits left' });
   }
-  const plan = field('userType', 'user_type');
-  return {
-    ...(typeof plan === 'string' ? { plan } : {}),
-    ...(until ? { until } : {}),
-    windows,
-  };
+  return out;
 }
 
 export const _qoderAuth = { readStoredAuth, resolveQoderAuth, authApiHeaders, fetchQoderUsage, parseQoderUsage };

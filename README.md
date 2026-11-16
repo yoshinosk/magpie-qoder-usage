@@ -6,31 +6,17 @@
 [![Node.js](https://img.shields.io/badge/node-%3E%3D18-339933.svg)](https://nodejs.org/)
 [![GitHub](https://img.shields.io/badge/GitHub-magpie--qoder--usage-181717.svg)](https://github.com/yoshinosk/magpie-qoder-usage)
 
-把 Qoder 的用量**合并进 Magpie 自带的「用量」页**，而不是再加一个独立面板。
+本插件是 Magpie 的 Qoder 用量插件：把 Qoder 的 Credits 花销与 token 用量折算成 Magpie 的用量记录，并提供用量查询、token 估算与系数标定三组工具，用来核对 Qoder 的实际消耗与花销构成。
 
-- **复用已有 Qoder 插件的登录**：不重复登录、不手动填 Cookie；
-- **自动导入本地用量**：网关钩子读取 `~/.qoder/projects` 和 `~/.qoder-cn/projects`，把逐请求记录写进 Magpie 的 `usage.jsonl`；
-- **按真实会话合计**：记录不带 `source: "reported"`，因此会像网关调用一样出现在「用量 → 概况 / 请求 / 会话」，并按 Qoder 的真实 session id 分组；
-- **附带 token 推断工具**：由 credits 反推 prompt / 输出 token，支持模型倍率与限时调价；
-- **纯本地、可选联网**：不需要 Cookie 也能工作；数据不上传到任何第三方服务。
+- **复用现有 Qoder 登录**：不重复登录、不手填 Cookie；
+- **自动导入本地用量**：网关钩子定时读取 `~/.qoder/projects`、`~/.qoder-cn/projects` 的逐请求记录，写进 Magpie 的 `usage.jsonl`；
+- **按真实会话合计**：记录不带 `source: "reported"`，与网关调用一起出现在「用量 → 概况 / 请求 / 会话」，按 Qoder 的 session id 分组；
+- **带 token 推断工具**：prompt 优先取自本地 `context_usage_ratio`，接口数据才由实付 credits 反推；支持模型倍率与限时调价；
+- **纯本地、可选联网**：不配 Cookie 也能工作，数据不上传任何第三方服务。
 
-> 本项目是非官方社区插件，与 Qoder、Magpie 官方无隶属关系。Qoder 的接口和本地数据格式可能随时变化，遇到问题请提 Issue。
+> 非官方社区插件，与 Qoder、Magpie 官方无隶属关系。Qoder 的接口和本地数据格式可能随时变化，遇到问题请提 Issue。
 
-## 目录
-
-- [工作原理](#工作原理)
-- [前置条件](#前置条件)
-- [安装](#安装)
-- [快速开始](#快速开始)
-- [MCP 工具](#mcp-工具)
-- [命令行（不经过 agent）](#命令行不经过-agent)
-- [插件选项](#插件选项)
-- [Token 与 credits 换算](#token-与-credits-换算)
-- [数据文件、去重与迁移](#数据文件去重与迁移)
-- [常见问题](#常见问题)
-- [隐私与安全](#隐私与安全)
-- [开发与贡献](#开发与贡献)
-- [许可证](#许可证)
+**目录**：[工作原理](#工作原理) · [前置条件](#前置条件) · [安装](#安装) · [快速开始](#快速开始) · [MCP 工具](#mcp-工具) · [命令行](#命令行) · [插件选项](#插件选项) · [Token 与 credits 换算](#token-与-credits-换算) · [数据、去重与迁移](#数据去重与迁移) · [常见问题](#常见问题) · [隐私与安全](#隐私与安全) · [开发与贡献](#开发与贡献)
 
 ## 工作原理
 
@@ -53,7 +39,7 @@ Qoder CLI / IDE
 1. 读取 Magpie 的 `plugin-auth.json`，复用现有 Qoder 插件保存的登录去查 credits 历史或额度；
 2. 把 Qoder 本地的逐请求用量追加到 Magpie 的 `usage.jsonl`。
 
->「用量 → 上下文」读的是经过 Magpie 网关的请求正文。Qoder 客户端直连 Qoder 的调用没有经过网关，因此只能在概况 / 请求 / 会话中合计 token，无法还原上下文构成。若要让 Qoder 调用进入「上下文」，需要让它走 Magpie 的 Qoder provider。
+> 「用量 → 上下文」读的是经过 Magpie 网关的请求正文。Qoder 客户端直连 Qoder 的调用没有经过网关，因此只能在概况 / 请求 / 会话中合计 token，无法还原上下文构成。若要让 Qoder 调用进入「上下文」，需要让它走 Magpie 的 Qoder provider。
 
 ## 前置条件
 
@@ -93,8 +79,6 @@ cd magpie-qoder-usage
 magpie plugin add .
 ```
 
-如果本仓库之后发布到 npm，也可以直接用包名安装。
-
 安装后检查：
 
 ```bash
@@ -127,17 +111,18 @@ Magpie 会把工具挂到自己的 MCP 服务器 `/mcp/magpie/tools`，实际名
 | `magpie-qoder-usage_estimate` | 给定 credits、h、输出 token，估算 prompt / 输出 token；给 `model` 时自动套当时倍率 |
 | `magpie-qoder-usage_calibrate` | 用 3 组以上 SSE 探针重新标定 A/B/C；探针用的是其他模型时给 `model` 会自动折算回 Flash 基准 |
 
+三个工具都支持 `format: markdown | json`（默认 `markdown`）。
+
 ### `magpie-qoder-usage_usage`
 
 | 参数 | 类型 | 默认 | 说明 |
 |---|---|---|---|
-| `days` | number | 插件选项（30） | 统计最近多少天 |
-| `basis` | `original` \| `credits` | `original` | 积分口径 |
+| `days` | number | 插件选项（30） | 统计最近多少天；`inputFile` 也按这个窗口过滤 |
+| `basis` | `original` \| `credits` | `credits` | 积分口径；token 推断固定按实付 credits，`original` 只影响原价列（内部会按折扣比折算） |
 | `includeLocal` | boolean | `true` | 是否扫描本地 Qoder 会话校准 h |
 | `inputFile` | string | 无 | 离线模式：读取已保存的接口 JSON |
-| `report` | boolean | `true` | 是否写入 Magpie 的 `usage.jsonl` |
+| `report` | boolean | `true` | 是否把本次结果写入 Magpie 的 `usage.jsonl` |
 | `modelFactors` | object | 无 | 覆盖模型倍数（相对 Qwen3.8-Flash），如 `{"Qwen4-Max-Preview":4}` |
-| `format` | `markdown` \| `json` | `markdown` | 返回格式 |
 
 ### `magpie-qoder-usage_estimate`
 
@@ -148,8 +133,8 @@ Magpie 会把工具挂到自己的 MCP 服务器 `/mcp/magpie/tools`，实际名
 | `outputTokens` | number | `0` | 输出 token 总量 |
 | `model` | string | 无 | 模型名，如 `Qwen4-Max-Preview`；给定时按当时倍率折算 |
 | `at` | ISO / 毫秒 | 现在 | 请求时间，用于取限时折扣期间的倍率 |
-| `factor` | number | 无 | 直接指定相对 Flash 的倍数，优先于 `model` |
-| `format` | `markdown` \| `json` | `markdown` | 返回格式 |
+| `modelFactor` | number | 无 | 直接指定相对 Flash 的倍数，优先于 `model` |
+| `factor` | number | 无 | `modelFactor` 的别名 |
 
 ### `magpie-qoder-usage_calibrate`
 
@@ -157,7 +142,7 @@ Magpie 会把工具挂到自己的 MCP 服务器 `/mcp/magpie/tools`，实际名
 |---|---|---|---|
 | `probes` | array | 必填 | 探针数组：`{case?, prompt, cached?, completion, credits}` |
 | `model` | string | `Qwen3.8-Flash` | 探针使用的模型；会按倍率折算回 Flash 基准 |
-| `format` | `markdown` \| `json` | `markdown` | 返回格式 |
+| `at` | ISO / 毫秒 | 现在 | 探针请求时间，用于取当时的限时倍率 |
 
 ### 在 agent 里使用
 
@@ -177,9 +162,9 @@ Magpie 会把工具挂到自己的 MCP 服务器 `/mcp/magpie/tools`，实际名
 调用 magpie-qoder-usage_calibrate，用这 4 组探针重新标定：...
 ```
 
-> 在 agent 里调用工具会让工具结果进入该 agent 的上下文，下一轮请求的 prompt token 会略有增加。若只想导入数据，请用下面的 CLI。
+> 在 agent 里调用工具会让结果进入该 agent 的上下文，下一轮请求的 prompt token 会略有增加。若只想导入数据，请用下面的 CLI。
 
-## 命令行（不经过 agent）
+## 命令行
 
 `refresh.mjs` 调用与 `magpie-qoder-usage_usage` 相同的逻辑，把记录写进 `usage.jsonl`；因为不经过任何模型，所以不会增加 Magpie 的请求 / 会话 / token 用量。
 
@@ -238,7 +223,7 @@ magpie plugin options magpie-qoder-usage '{"autoImport": true, "intervalMinutes"
 | `days` | `30` | 默认统计天数 |
 | `pageSize` | `200` | 分页大小 |
 | `maxPages` | `50` | 最多翻页数 |
-| `basis` | `original` | `original` 或 `credits` |
+| `basis` | `credits` | `credits`（实付）或 `original`（原价） |
 | `localDir` | 自动 | 只读一个本地目录；默认同时读 `~/.qoder/projects` 与 `~/.qoder-cn/projects` |
 | `localDirs` | `[]` | 多个目录，见下方示例 |
 | `noLocal` | `false` | 设为 `true` 时不扫本地 |
@@ -257,16 +242,6 @@ magpie plugin options magpie-qoder-usage '{"autoImport": true, "intervalMinutes"
   "D:/qoder/projects",
   { "dir": "D:/qoder-cn/projects", "agent": "qoder-cn", "provider": "qoder-cn" }
 ]
-```
-
-完整示例：
-
-```bash
-magpie plugin options magpie-qoder-usage '{
-  "autoImport": true,
-  "intervalMinutes": 5,
-  "defaultHitRate": 0.98
-}'
 ```
 
 > 现有 Qoder 插件登录后不需要 `cookieFile`。只有详细历史读不了、又必须做 token 推断时才需要它，或者改用 `inputFile`。
@@ -292,10 +267,19 @@ prompt = (credits / factor − C×out) / [A(1−h) + B·h]
 ```
 
 - `completion_tokens` 已包含 `reasoning_tokens`，回归时只使用 completion，不能再加 reasoning；
-- 输出 token 无法由 credits 唯一反解，只能给经验区间；
-- `h` 由本地 `context_usage_ratio` 反解；没有本地数据时使用 `0.98`；
-- 有小输出样本时，直接用实测输入单价反解 `h`；
-- 没有倍率记录的模型按 Flash 处理（`factor=1`），结果仅供参考。
+- **prompt 优先用本地 `context_usage_ratio × 1M` 直接取**；只有接口数据、本地没有对应请求时才从实付 credits 反推；
+- `credits` 是折扣后实付，`original_credits` 是折扣前原价。用 `original_credits` 反推时，`factor` 必须同步乘 `original_credits / credits`，否则促销行会被放大（例如 Qwen4 的 5 倍折扣）；
+- 输出 token 无法由 credits 唯一反解；本地有 prompt 时，用「credits − 输入成本」的残差按该模型单价反解，没有可靠单价时置 0；
+- `h` 由本地小输出样本的实测输入单价反解；没有本地数据时使用 `0.98`；
+- 没有官方倍率、也没有实测样本的模型标记为「未标定」，输出不计入 token 合计，不再按 Flash 处理。
+
+### billable 与费用
+
+Qoder 官方定义：`billable` 表示该请求是否计入用户的 Credits 用量；`credits` 是折扣后值，`original_credits` 是折扣前值。
+
+- `billable: true` 的请求才计入「实付积分 / 实付金额」；
+- `billable: false` 通常是计划内 / 免费模型，`credits` 只作参考，单独列为「计划内积分」，不写入账本 `cost`；
+- token 统计仍包含这些请求（它们确实消耗了模型资源），只是不产生费用。
 
 ### 官方参考系数
 
@@ -335,7 +319,7 @@ Qoder 文档明确说明：参考系数「用于比较同类型任务下不同�
 
 因此插件采用**双轨**策略：
 
-1. **有本地会话数据时（默认）**：按 `模型 + 当时倍率` 分组，用「小输出请求」的中位单价实测每个模型相对 Flash 的真实倍数，再做折算。实测窗口内整体偏差 **0.0%**，而纯用官方倍率会偏差 **+126%**。
+1. **有本地会话数据时（默认）**：按 `模型 + 当时倍率` 分组，用「小输出请求」的中位单价实测每个模型相对 Flash 的真实倍数，再做折算。实测窗口内整体偏差 **0.0%**，而纯用官方倍率会偏差 **+126%**；
 2. **没有本地数据时**：退回官方倍率表兜底，并在输出里标注「仅供参考」。
 
 影响范围：
@@ -345,7 +329,7 @@ Qoder 文档明确说明：参考系数「用于比较同类型任务下不同�
 - 反解 `h` 时使用 **Flash 等效 credits**；有实测单价时直接由单价反解；
 - `magpie-qoder-usage_estimate` 支持直接给 `model` 和可选的 `at`，自动使用当时的倍率。
 
-## 数据文件、去重与迁移
+## 数据、去重与迁移
 
 ### 写入的记录
 
