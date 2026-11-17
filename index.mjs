@@ -26,6 +26,8 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { resolveQoderAuth, authApiHeaders, fetchQoderUsage, parseQoderUsage } from './auth.mjs';
+import { captureWebCookie, clearWebCookie, WEB_COOKIE_FILE } from './web-login.mjs';
+import { startPageService } from './page-server.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -54,6 +56,22 @@ const USAGE_RID_PREFIX = 'qoder:';
 const BASE_MULTIPLIER = 0.1;
 
 /**
+ * 实测的「每 token 溢价」（相对 Flash），只在没有本地实测样本时兜底用。
+ *
+ * Sonus：官方系数 8×（= 80× Flash），但拿 11-13 那个 Sonus 会话交叉验证
+ * （本地 ratio×1M 量出 5.136M prompt、807.7 credits；网页同一会话 847.7
+ * credits），反推得的倍数约 193–201× Flash。用 80× 会把 prompt 放大 2.5 倍
+ * （12.98M vs 5.14M）。这里取 200×，和本地实测口径对齐。
+ *
+ * 官方系数是「同类型任务的 credits 对比」，不是逐 token 单价（见 README），
+ * 所以这两套数字并存：MODEL_MULTIPLIER 管展示与 credits 口径，
+ * 本表只影响 credits → token 的折算。
+ */
+const MODEL_TOKEN_FACTOR = {
+  Sonus: 200,
+};
+
+/**
  * Qoder 官方「Credits 用量参考系数」（相对 1× 基准）。
  * 只影响 credits ↔ token 的换算，不影响 credits 本身的统计。
  */
@@ -72,24 +90,29 @@ const MODEL_MULTIPLIER = {
   'DeepSeek-Flash': 0.1,
   'GLM-5.3': 0.8,
   'GLM-5.3-Flash': 0.1,
+  // 接口里写的是没有连字符的 GLM5.3-Flash，两种拼法都要认
+  'GLM5.3': 0.8,
+  'GLM5.3-Flash': 0.1,
   'Kimi-K3.1-Pro': 1,
   'Kimi-K2.8-Preview': 0.8,
   'Step-5-Preview': 0.3,
   'MiniMax-M3.1-Flash': 0.1,
+  // 官方 2026-09-21 起由 3.2× 调到 8×，相对 Flash 是 80×。
+  // 但实测的逐 token 倍数约 200×，token 折算走 MODEL_TOKEN_FACTOR。
+  Sonus: 8,
 };
 
 /**
  * 限时折扣 / 调价：按请求时间取当时的倍率（时间用 +08:00）。
- * Qwen4-Max-Preview（原匿名 QoDuck）：
- *   - 11-11 上架，限时 2 折 0.1×；
- *   - 11-16 10:00 起调回 0.4×。
+ * Qwen4-Max-Preview 和 Qwen4-Max 是两个不同的模型，调价也不同步：
+ *   - Qwen4-Max-Preview（原匿名 QoDuck）：11-11 上架限时 2 折 0.1×，**之后一直是 0.1×**；
+ *   - Qwen4-Max：11-11 起 0.1×，11-16 10:00 起调回 0.4×。
  * 命中不到 schedule 时回落到 MODEL_MULTIPLIER。
  */
 const MULTIPLIER_SCHEDULE = {
   'Qwen4-Max-Preview': [
     { from: 0, multiplier: 0.5 },
     { from: Date.parse('2026-11-11T00:00:00+08:00'), multiplier: 0.1 },
-    { from: Date.parse('2026-11-16T10:00:00+08:00'), multiplier: 0.4 },
   ],
   'Qwen4-Max': [
     { from: 0, multiplier: 0.5 },
@@ -99,7 +122,6 @@ const MULTIPLIER_SCHEDULE = {
   QoDuck: [
     { from: 0, multiplier: 0.5 },
     { from: Date.parse('2026-11-07T00:00:00+08:00'), multiplier: 0.1 },
-    { from: Date.parse('2026-11-16T10:00:00+08:00'), multiplier: 0.4 },
   ],
 };
 
@@ -233,6 +255,8 @@ function resolveCookie(config) {
   }
 
   const candidates = [
+    // 网页登录（login 工具 / hooks）保存的会话，比手动 cookie.txt 更新更及时
+    WEB_COOKIE_FILE,
     path.join(__dirname, 'cookie.txt'),
     path.join(__dirname, '..', 'cookie.txt'),
     path.join(process.cwd(), 'cookie.txt'),
@@ -335,13 +359,28 @@ async function fetchHistories(config, headers, days, signal) {
   const total = Number(meta.total_size) || 0;
   // 分页到上限但还有下一页 / 总数没收齐，必须在结果里提示，不能静默截断
   const truncated = Boolean((total && rows.length < total) || (pagesRead >= config.maxPages && meta.next_page));
+
+  // 接口的 date_range 参数实际不生效（实测 2d / 7d / 30d 返回同一批全量历史），
+  // 时间窗只能在客户端过滤。时间缺失的行保留，宁可多算也不静默丢数据。
+  let picked = rows;
+  let dropped = 0;
+  if (days > 0) {
+    const cutoff = Date.now() - days * 864e5;
+    picked = rows.filter((r) => {
+      const t = toMs(r.time);
+      return !t || t >= cutoff;
+    });
+    dropped = rows.length - picked.length;
+  }
+
   return {
-    rows,
+    rows: picked,
     meta,
     elapsedMs: Date.now() - startedAt,
     source: 'api',
     truncated,
     total: total || rows.length,
+    dropped,
   };
 }
 
@@ -370,7 +409,7 @@ async function fetchForTool(config, directory, days, signal) {
     try {
       const cookieConfig = agent === 'qoder-cn' ? { ...config, base: existing.apiBase } : config;
       const data = await fetchHistories(cookieConfig, apiHeaders(resolveCookie(cookieConfig)), days, signal);
-      return { ...data, agent, provider, authKey: existing.key };
+      return { ...data, agent, provider, authKey: existing.key, viaWeb: true };
     } catch {
       // 最后退到现有登录能读的额度接口
       for (const token of existing.tokens) {
@@ -393,17 +432,74 @@ async function fetchForTool(config, directory, days, signal) {
   }
   try {
     const data = await fetchHistories(config, apiHeaders(resolveCookie(config)), days, signal);
-    return { ...data, agent: 'qoder', provider: 'qoder' };
+    return { ...data, agent: 'qoder', provider: 'qoder', viaWeb: true };
   } catch (err) {
     throw new Error(
       [
         '没有找到现有 Qoder 插件的登录，也没有可用的 Cookie。',
         '请先安装并登录 @magpie-community/opencode-qoder-auth；本插件会复用它保存的账号。',
         '如果那个插件已经登录，确认本插件的 input.directory 指向 Magpie 配置目录（plugin-auth.json 所在处）。',
+        '要读 credits 历史，运行 magpie-qoder-usage_login 登录网页（会保存 ~/.qoder-usage/cookie.txt）。',
         `原始错误：${err.message}`,
       ].join('\n'),
     );
   }
+}
+
+/** 探测可用 Cookie：完全没有时返回 null，不抛错（hook 每轮都要跑，不能因为没登录就报错）。 */
+function tryResolveCookie(config) {
+  try {
+    return resolveCookie(config);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 用接口验一次 Cookie 是否还能读 credits 历史：只有它认这个会话才算登录成功。
+ * 只取一行（pageSize=1、不限时间窗），成本可以忽略；401/403 会抛错，这里一律算失败。
+ */
+async function verifyWebCookie(config, cookie, { signal } = {}) {
+  try {
+    const probe = await fetchHistories({ ...config, maxPages: 1, pageSize: 1 }, apiHeaders(cookie), 0, signal);
+    return Array.isArray(probe.rows);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 用网页会话读账号级 credits 历史，再按和 usage 工具同一套口径折成 token。
+ *
+ * 这是 Qoder 1.1.86 之后唯一可行的路径：本地会话 jsonl 已经不写 usage，
+ * credits 历史接口又不认插件现有的 dt-/jt- token，只剩网页 Cookie。
+ * 没有 Cookie 时返回空结果而不是抛错，调用方（hook）据此回落到本地扫描。
+ */
+async function webHistoryRecords(
+  config,
+  { days = config.days, hitRate = config.defaultHitRate, modelFactors = config.modelFactors, signal, agent = 'qoder', provider = 'qoder' } = {},
+) {
+  const cookie = tryResolveCookie(config);
+  if (!cookie) return { rows: [], records: [], stats: null, source: 'web', reason: 'no-cookie' };
+
+  const fetched = await fetchHistories(config, apiHeaders(cookie), days, signal);
+  const rows = fetched.rows || [];
+  if (!rows.length) return { rows: [], records: [], stats: null, source: 'web', fetched };
+
+  // 接口只有操作级汇总，没有逐条的 prompt/输出实测值：输出按条数给经验先验，
+  // prompt 由 credits 反推——和 usage 工具走接口时完全一样的口径。
+  //
+  // 口径必须用 original：网页历史里绝大部分操作是「计划内未扣费」（credits=0、
+  // original_credits 才是参考值），按实付算这些行 basis=0 会被整批丢掉，
+  // 「用量 → 会话」就看不到 Qoder 的 token 了。buildStats 会按折扣比同步折算
+  // factor，所以原始口径反推出的 token 与实付口径一致。
+  const outputTokens = [
+    rows.length * config.outputPerMessage[0],
+    rows.length * config.outputPerMessage[1],
+  ];
+  const stats = buildStats(rows, { basis: 'original', hitRate, outputTokens, modelFactors });
+  const records = stats.rows.map((r) => apiUsageRecordOf(r, { agent, provider })).filter(Boolean);
+  return { rows, records, stats, fetched, source: 'web' };
 }
 
 function loadFromFile(file) {
@@ -759,8 +855,9 @@ function multiplierKey(model, ts = 0) {
  * 优先级：
  *   1. 调用方/插件显式给的 modelFactors（相对 Flash 的倍数）
  *   2. 本地会话实测的倍数（observed：model 每 1M prompt token 的 credits ÷ Flash 的）
- *   3. 官方参考系数 ÷ 0.1
- *   4. 1（未知模型按 Flash 算）
+ *   3. 内置实测表 MODEL_TOKEN_FACTOR（官方系数与实测差太远的模型）
+ *   4. 官方参考系数 ÷ 0.1
+ *   5. 1（未知模型按 Flash 算）
  */
 function makeFactorResolver({ modelFactors = {}, observed = null } = {}) {
   const flashRate = observed?.flashRate > 0 ? observed.flashRate : null;
@@ -779,6 +876,9 @@ function makeFactorResolver({ modelFactors = {}, observed = null } = {}) {
         return clamp(rate / flashRate, 0.02, 400);
       }
     }
+
+    const measuredKey = findModelKey(MODEL_TOKEN_FACTOR, label) || findModelKey(MODEL_TOKEN_FACTOR, model);
+    if (measuredKey && MODEL_TOKEN_FACTOR[measuredKey] > 0) return MODEL_TOKEN_FACTOR[measuredKey];
 
     const multiplier = modelMultiplier(model, ts);
     // 没有官方倍率、也没有实测样本：返回 null，调用方把它当「未标定」处理，
@@ -953,12 +1053,15 @@ function multiplierNotes(rows, modelFactors = {}, observed = null) {
     notes.push(`本地实测：${measured.join('、')}（官方倍率只作展示，实际折算用实测值）`);
   }
 
-  // 只有数据里真的出现 Qwen4 时，才提示调价时间线
+  // 只有数据里真的出现 Qwen4 时，才提示调价时间线；两个模型各说各的
   const hasQwen4 = [...byModel.values()].some((entry) => findModelKey(MULTIPLIER_SCHEDULE, MODEL_LABEL[entry.raw] || entry.raw));
-  const qwen4 = MULTIPLIER_SCHEDULE['Qwen4-Max-Preview'];
-  if (hasQwen4 && qwen4?.length > 1) {
-    const parts = qwen4.slice(1).map((p) => `${timeText(p.from)} 起 ${round(p.multiplier, 3)}×`);
-    notes.push(`Qwen4-Max-Preview 按请求时间取当时倍率：${parts.join('，')}`);
+  if (hasQwen4) {
+    for (const key of ['Qwen4-Max-Preview', 'Qwen4-Max']) {
+      const points = MULTIPLIER_SCHEDULE[key] || [];
+      if (points.length < 2) continue;
+      const parts = points.slice(1).map((p) => `${timeText(p.from)} 起 ${round(p.multiplier, 3)}×`);
+      notes.push(`${key} 按请求时间取当时倍率：${parts.join('，')}`);
+    }
   }
   return notes;
 }
@@ -1480,7 +1583,10 @@ function apiUsageRecordOf(row, { agent = 'qoder', provider = 'qoder' } = {}) {
   const input = Math.max(0, Math.round(row._uncached || 0));
   const cached = Math.max(0, Math.round(row._cached || 0));
   const out = Math.max(0, Math.round(row._outTokens || 0));
-  const cost = Number(row.cost) || Number(row.original_cost) || 0;
+  // cost 用接口自己的实付金额；只有接口没给 cost 时才退回 original_cost，
+  // 否则「计划内未扣费」的行（cost=0、original_cost=0.1）会被记成一笔支出。
+  const rawCost = row.cost != null ? Number(row.cost) : Number(row.original_cost);
+  const cost = Number.isFinite(rawCost) ? rawCost : 0;
   return {
     t: new Date(t).toISOString(),
     agent,
@@ -1494,9 +1600,9 @@ function apiUsageRecordOf(row, { agent = 'qoder', provider = 'qoder' } = {}) {
     reasoning: 0,
     status: 200,
     ...(cost > 0 && row.billable !== false ? { cost } : {}),
-    // The API history is operation-level and has no session id; a day is
-    // the closest grouping it can offer.
-    session: `qoder-api-${sourceTag}-${day}`,
+    // 接口给了 session_id 就用它，这样「用量 → 会话」里 qoder 的会话能直接对上；
+    // 没有的话退回按天分组。
+    session: row.session_id ? String(row.session_id) : `qoder-api-${sourceTag}-${day}`,
   };
 }
 
@@ -1801,12 +1907,34 @@ function normalizeConfig(options = {}) {
     autoImport: options.autoImport !== false,
     intervalMinutes: Math.max(1, Number(options.intervalMinutes) || 5),
     usageLog: options.usageLog || '',
+    // The page's local service (Plugins → Qoder Usage). 0 = the default port.
+    port: Number(options.port) > 0 && Number(options.port) < 65536 ? Number(options.port) : 0,
   };
 }
 
 export const QoderUsagePlugin = async (input, options = {}) => {
   const config = normalizeConfig(options);
   const directory = input?.directory || os.homedir();
+
+  // 插件页面（插件 → Qoder 用量）由这个宿主里的本地服务提供：它读 cookie 与
+  // 账本，并替页面完成重新登录。端口被别的程序占掉只影响页面，不能因此让
+  // 工具和钩子加载失败，所以这里只记日志、不抛出。
+  startPageService({
+    port: config.port || undefined,
+    directory,
+    api: {
+      config,
+      verifyCookie: (cookie) => verifyWebCookie(config, cookie),
+      webHistoryRecords: (opts) => webHistoryRecords(config, opts),
+      importUsageRecords,
+    },
+  }).catch((err) => {
+    try {
+      console.error(`[qoder-usage] page service did not start: ${err?.message || err}`);
+    } catch {
+      // 日志写不出去也不影响插件本身
+    }
+  });
 
   return {
     tool: {
@@ -1842,8 +1970,6 @@ export const QoderUsagePlugin = async (input, options = {}) => {
         },
         async execute(args = {}, ctx = {}) {
           const days = Number(args.days) || config.days;
-          const basis =
-            args.basis === 'credits' || args.basis === 'original' ? args.basis : config.basis;
           const includeLocal = args.includeLocal !== false && !config.noLocal;
           const report = args.report !== false && config.reportToUsage;
           const modelFactors = { ...config.modelFactors, ...(args.modelFactors || {}) };
@@ -1851,6 +1977,17 @@ export const QoderUsagePlugin = async (input, options = {}) => {
           const fetched = args.inputFile
             ? loadFromFile(args.inputFile)
             : await fetchForTool(config, directory, days, ctx.abort);
+
+          // 网页历史里大部分操作是「计划内未扣费」（credits=0，original_credits 才是参考值）。
+          // 按实付口径会把它们整批丢掉，「用量 → 会话」就看不到 Qoder 的 token 了，
+          // 所以网页数据默认用原始口径——这也和网关钩子写进 usage.jsonl 的口径一致。
+          // 显式传 basis 时仍按用户的选择。
+          const basis =
+            args.basis === 'credits' || args.basis === 'original'
+              ? args.basis
+              : fetched.viaWeb
+                ? 'original'
+                : config.basis;
 
           if (fetched.quotaOnly) {
             const localOnly = includeLocal
@@ -1985,9 +2122,13 @@ export const QoderUsagePlugin = async (input, options = {}) => {
           );
           const apiOriginalBasis = rows.reduce((s, r) => s + num(r.original_credits), 0);
           // 接口记录的 credits 已按各模型倍率计价；折算成 Flash 等效才能和 A/B/C 对齐
+          // 网页历史是按官方倍率推算的稳定口径：本地样本（尤其 Sonus 只有几块）
+          // 测出来的倍率噪声很大，不要让它覆盖官方系数，否则同一批数据在报告和
+          // 账本里会算出两套 token。
+          const observedForFactor = fetched.viaWeb ? null : local?.observed;
           const apiFactorOf = makeFactorResolver({
             modelFactors,
-            observed: local?.observed,
+            observed: observedForFactor,
             hitRate: config.defaultHitRate,
           });
           const apiFlashPaid = rows.reduce((s, r) => {
@@ -2074,6 +2215,13 @@ export const QoderUsagePlugin = async (input, options = {}) => {
               localStats.length * config.outputPerMessage[0],
               localStats.length * config.outputPerMessage[1],
             ];
+          } else if (fetched.viaWeb) {
+            // 和 webHistoryRecords / 网关钩子同一套先验：按操作条数给输出区间，
+            // 这样报告和写进 usage.jsonl 的记录才是同一套数。
+            outputTokens = [
+              statsRows.length * config.outputPerMessage[0],
+              statsRows.length * config.outputPerMessage[1],
+            ];
           } else {
             // 没有可用的本地数据时，用 Flash 等效 credits 估输出区间，避免高倍率模型把输出放大
             const basePrompt = apiFlashPaid * promptPerCredit(hitRate, 1);
@@ -2085,7 +2233,7 @@ export const QoderUsagePlugin = async (input, options = {}) => {
             hitRate,
             outputTokens,
             modelFactors,
-            observed: local?.observed,
+            observed: observedForFactor,
           });
 
           let imported = null;
@@ -2113,6 +2261,7 @@ export const QoderUsagePlugin = async (input, options = {}) => {
 
           const result = {
             source: fetched.source,
+            viaWeb: fetched.viaWeb === true,
             tokenSource: localStats ? 'local' : 'api',
             apiCoverage: coverage,
             truncated: fetched.truncated === true,
@@ -2127,13 +2276,15 @@ export const QoderUsagePlugin = async (input, options = {}) => {
             按类型: stats.按类型,
             按模型: stats.按模型,
             每日总消耗: stats.每日总消耗,
-            倍率说明: multiplierNotes(stats.rows, modelFactors, local?.observed),
+            倍率说明: multiplierNotes(stats.rows, modelFactors, observedForFactor),
             calibration,
             imported,
             说明: [
               localStats
                 ? '本报告和 usage.jsonl 都用本地逐请求数据：prompt 来自 context_usage_ratio × 1M，不再从 credits 反推。'
-                : '本地数据不足，prompt 由实付 credits 反推；这是估算值，不是会话实测值。',
+                : fetched.viaWeb
+                  ? '数据来自网页 credits 历史（账号级、操作级）。计划内未扣费的操作用 original_credits 反推 token，实付积分仍只算真正扣掉的 credits。'
+                  : '本地数据不足，prompt 由实付 credits 反推；这是估算值，不是会话实测值。',
               '等效未命中 token = 积分 / A，不依赖 h，但仍依赖 A 的标定。',
               '输出 token 按该模型单价从「credits − 输入成本」反解；未标定模型输出置 0，不假装是 Flash。',
               'imported 表示已写入 Magpie 的 usage.jsonl，会合计到用量页的概况、请求和会话。',
@@ -2286,6 +2437,132 @@ export const QoderUsagePlugin = async (input, options = {}) => {
           return args.format === 'json' ? JSON.stringify(fit, null, 2) : formatCalibrationMarkdown(fit);
         },
       },
+
+      login: {
+        description:
+          '登录 Qoder 网页。会打开一个独立的浏览器窗口，你在里面登录 qoder.com；登录成功后本插件保存网页会话 Cookie（~/.qoder-usage/cookie.txt），并用网页 credits 历史回填最近 N 天的用量。Qoder 1.1.86 起本地会话不再写 usage，这类用量只能靠网页 credits 记录推算。',
+        args: {
+          type: 'object',
+          properties: {
+            days: { type: 'number', description: '回填最近多少天，默认使用插件选项（30）' },
+            timeoutSeconds: { type: 'number', description: '等待登录的秒数，默认 240' },
+            browser: {
+              type: 'string',
+              enum: ['auto', 'edge', 'chrome'],
+              description: '用哪个浏览器打开登录页，默认 auto',
+            },
+            clear: {
+              type: 'boolean',
+              description: '先丢弃已保存的 Cookie 再登录，默认 false；已保存且仍有效时直接复用，不弹窗口',
+            },
+            report: {
+              type: 'boolean',
+              description: '是否把回填结果写入 Magpie 的 usage.jsonl，默认 true',
+            },
+            format: { type: 'string', enum: ['markdown', 'json'], description: '返回格式，默认 markdown' },
+          },
+          additionalProperties: false,
+        },
+        async execute(args = {}, ctx = {}) {
+          const days = Math.max(1, Number(args.days) || config.days);
+          const timeoutMs = Math.max(30, Number(args.timeoutSeconds) || 240) * 1000;
+          const report = args.report !== false && config.reportToUsage;
+          if (args.clear === true) clearWebCookie();
+
+          // 用接口验一次：只有它认这个 Cookie，才算登录成功。
+          const verify = (cookie) => verifyWebCookie(config, cookie, { signal: ctx.abort });
+
+          const phases = [];
+          let cookie = args.clear === true ? null : tryResolveCookie(config);
+          let reused = false;
+          if (cookie) {
+            reused = await verify(cookie);
+            if (!reused) cookie = null;
+          }
+
+          let captured = null;
+          if (!cookie) {
+            captured = await captureWebCookie({
+              browser: args.browser || 'auto',
+              timeoutMs,
+              verify,
+              onPhase: (phase) => phases.push(phase),
+            });
+            cookie = captured.cookie;
+          }
+
+          const web = await webHistoryRecords({ ...config, cookie }, { days, signal: ctx.abort });
+
+          let imported = null;
+          if (report && web.records.length) {
+            try {
+              imported = await importUsageRecords(web.records, {
+                directory,
+                logPath: config.usageLog || '',
+              });
+            } catch (err) {
+              imported = { error: err?.message || String(err) };
+            }
+          }
+
+          const result = {
+            loggedIn: true,
+            cookieSource: reused ? 'stored' : 'new',
+            cookieFile: WEB_COOKIE_FILE,
+            browser: captured?.browser || null,
+            phases,
+            days,
+            apiTotal: web.fetched?.total ?? web.rows.length,
+            truncated: web.fetched?.truncated === true,
+            记录数: web.records.length,
+            fees: web.stats?.fees || null,
+            tokens: web.stats?.tokens || null,
+            按模型: web.stats?.按模型 || [],
+            imported,
+            说明: [
+              'Cookie 只保存在本机 ~/.qoder-usage/cookie.txt（0600），不要提交到仓库或发到聊天里。',
+              'Cookie 过期后重跑本命令即可；已失效时 verify 会自动判定，不会拿旧 Cookie 蒙混过关。',
+              '网页历史是操作级汇总，没有逐请求的时间和会话，账本里按 qoder-api-<cli|ide>-<日期> 归组。',
+            ],
+          };
+
+          if (args.format === 'json') return JSON.stringify(result, null, 2);
+          const lines = [
+            '# Qoder 网页登录',
+            '',
+            `- 结果：已登录（Cookie ${reused ? '复用已保存的会话' : `由 ${result.browser || '浏览器'} 抓取`}）`,
+            `- 保存位置：${WEB_COOKIE_FILE}`,
+            `- 回填窗口：最近 ${days} 天`,
+            `- 历史记录：${result.记录数} 条${result.apiTotal ? `（接口总数 ${result.apiTotal}${result.truncated ? '，本次被分页上限截断' : ''}）` : ''}`,
+          ];
+          if (result.fees) {
+            lines.push(`- 实付积分：${result.fees.实付积分}（原始 ${result.fees.原始积分}）`);
+            lines.push(`- 实付金额：$${result.fees.实付金额}`);
+          }
+          if (result.tokens) {
+            lines.push(
+              `- 估算 token：prompt ${fmtYi(result.tokens.promptToken)} / 输出 ${fmtYi(result.tokens.输出token)}（h=${result.tokens.命中率}）`,
+            );
+          }
+          if (result.按模型?.length) {
+            lines.push('');
+            lines.push('| 模型 | 记录 | credits | prompt | 输出 |');
+            lines.push('| --- | --- | --- | --- | --- |');
+            for (const m of result.按模型) {
+              lines.push(`| ${m.key} | ${m.count} | ${round(m.credits, 4)} | ${fmtYi(m.prompt)} | ${fmtYi(m.out)} |`);
+            }
+          }
+          if (imported) {
+            lines.push('');
+            lines.push(
+              imported.error
+                ? `> 写入 usage.jsonl 失败：${imported.error}`
+                : `> 已写入 usage.jsonl ${imported.imported} 条（跳过 ${imported.skipped} 条已导入的）`,
+            );
+          }
+          return lines.join('\n');
+        },
+      },
     },
   };
 };
@@ -2306,5 +2583,16 @@ export const _qoderUsage = {
   usageLogPath,
   importedStatePath,
   formatQuotaMarkdown,
+  webHistoryRecords,
+  tryResolveCookie,
+  verifyWebCookie,
+  modelMultiplier,
+  MULTIPLIER_SCHEDULE,
+  WEB_COOKIE_FILE,
 };
+
+// OpenCode v1 entry: with a default export of { id, server } the host takes
+// `server` as the plugin, so this module stays one plugin — the one above —
+// and the page service it starts is not registered a second time.
+export default { id: 'magpie-qoder-usage', server: QoderUsagePlugin };
 

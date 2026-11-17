@@ -1,11 +1,16 @@
-// Gateway hook: keeps Qoder's local usage merged into magpie's own ledger
+// Gateway hook: keeps Qoder's usage merged into magpie's own ledger
 // (usage.jsonl), so the Usage page's Overview, Requests and Sessions count
 // it beside the gateway's calls. It adds no page and no panel.
 //
-// The importer reads only the token/credit fields the Qoder CLI and IDE
-// already write under ~/.qoder/projects and ~/.qoder-cn/projects. It never
-// sends anything, and it needs no sign-in: the tool's quota reads still use
-// the existing Qoder plugin's login.
+// Two sources, in this order:
+//   1. the web credits history (needs a Cookie saved by the `login` tool) —
+//      the only source that still exists for Qoder 1.1.86+, whose session
+//      jsonl no longer records message.usage at all;
+//   2. the local session files under ~/.qoder/projects and ~/.qoder-cn/projects,
+//      for whatever older sessions still carry usage.
+// Only one of them is imported per run. The web history is an operation-level
+// summary of the same calls the local scan sees request by request, so
+// importing both would count the same usage twice.
 
 import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -14,6 +19,11 @@ import { fileURLToPath } from 'node:url';
 import { _qoderUsage } from './index.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
+
+// The web history is a rolling account summary; 2 days covers the gap
+// between runs (and a run that failed) without re-walking 30 days every 5
+// minutes. The `login` tool does the full backfill once.
+const WEB_DAYS = 2;
 
 let packageName = '';
 let packageOptions = {};
@@ -72,6 +82,29 @@ function readOptions() {
 
 let options = { ...packageOptions, ...(readOptions() || {}) };
 let running = false;
+let lastWebError = '';
+
+// webRecords returns the credits-history records, or null when there is no
+// Cookie or the request fails. A failure here is not fatal: the local scan
+// below still covers older sessions.
+async function webRecords(config) {
+  if (!_qoderUsage.tryResolveCookie(config)) return null;
+  try {
+    // 接口的 date_range 不生效，只能靠客户端按时间过滤；把 page_size 提到 1000
+    // （接口接受）后一次只要 2 个请求，5 分钟一轮也不心疼。
+    const web = await _qoderUsage.webHistoryRecords({ ...config, pageSize: 1000 }, { days: WEB_DAYS });
+    lastWebError = '';
+    return web?.records?.length ? web.records : null;
+  } catch (err) {
+    const message = err?.message || String(err);
+    // An expired Cookie would otherwise print the same line every cycle.
+    if (message !== lastWebError) {
+      lastWebError = message;
+      console.error(`magpie-qoder-usage: web history unavailable, using local scan: ${message}`);
+    }
+    return null;
+  }
+}
 
 async function run() {
   if (running) return;
@@ -79,23 +112,30 @@ async function run() {
   try {
     const config = _qoderUsage.normalizeConfig(options);
     if (!config.autoImport || !config.reportToUsage || config.noLocal) return;
-    const scan = _qoderUsage.scanAllLocalUsage(config, 0, Date.now(), null, {
-      hitRate: config.defaultHitRate,
-    });
-    const records = scan.rows.length
-      ? _qoderUsage.localUsageRecords(scan.rows, {
-          hitRate: _qoderUsage.scanHitRate(scan, config),
-          modelFactors: config.modelFactors,
-          observed: scan.observed,
-        })
-      : [];
+
+    let records = await webRecords(config);
+    let via = records ? 'web' : 'local';
+    let scan = null;
+    if (!records) {
+      scan = _qoderUsage.scanAllLocalUsage(config, 0, Date.now(), null, {
+        hitRate: config.defaultHitRate,
+      });
+      records = scan.rows.length
+        ? _qoderUsage.localUsageRecords(scan.rows, {
+            hitRate: _qoderUsage.scanHitRate(scan, config),
+            modelFactors: config.modelFactors,
+            observed: scan.observed,
+          })
+        : [];
+    }
+
     const result = await _qoderUsage.importUsageRecords(records, {
       directory: process.cwd(),
       logPath: config.usageLog || '',
     });
     if (result.imported || result.migrated) {
       const bits = [];
-      if (result.imported) bits.push(`added ${result.imported} Qoder usage records`);
+      if (result.imported) bits.push(`added ${result.imported} Qoder usage records from ${via}`);
       if (result.migrated) bits.push(`made ${result.migrated} older reported records local`);
       console.log(`magpie-qoder-usage: ${bits.join('; ')} (${result.log})`);
     }

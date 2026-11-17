@@ -8,15 +8,17 @@
 
 This plugin handles Qoder usage for Magpie: it turns Qoder's credit spend and token usage into Magpie usage records, and ships usage, estimation and calibration tools for checking what Qoder actually consumed and how the spend breaks down.
 
-- **Reuses your existing Qoder login** — no second sign-in, no manual cookies;
-- **Imports local usage automatically** — a gateway hook reads per-request records from `~/.qoder/projects` and `~/.qoder-cn/projects` and appends them to Magpie's `usage.jsonl`;
-- **Groups by real sessions** — records carry no `source: "reported"`, so they appear in Usage → Overview / Requests / Sessions just like gateway calls, grouped by the actual Qoder session id;
-- **Ships token-inference tools** — reads prompt tokens directly from local `context_usage_ratio`, and falls back to paid credits only for API-only data; supports per-model multipliers and time-limited pricing;
-- **Local-first** — works without cookies and never uploads your data to a third party.
+- **Signs in to the web once** — the `login` tool opens its own browser window, saves the web session cookie, and uses it to read account-level credit history;
+- **Imports usage automatically** — a gateway hook writes the web credit history (or local per-request records) into Magpie's `usage.jsonl`;
+- **Groups by real sessions** — records carry no `source: "reported"` and reuse Qoder's own `session_id`, so they appear in Usage → Overview / Requests / Sessions just like gateway calls;
+- **Ships token-inference tools** — reads prompt tokens directly from local `context_usage_ratio`, and falls back to credits only for API-only data; supports per-model multipliers and time-limited pricing;
+- **Local-first** — works without signing in and never uploads your data to a third party.
+
+> **Since Qoder 1.1.86 local sessions no longer record `message.usage`**, and `token` stays 0. That usage can only be reconstructed from the web credit history, which is why this plugin added a web sign-in. See [Web sign-in](#web-sign-in).
 
 > This is an unofficial community plugin. It is not affiliated with Qoder or Magpie. Qoder's APIs and local data formats may change at any time; please open an issue if something breaks.
 
-**Contents**: [How it works](#how-it-works) · [Requirements](#requirements) · [Installation](#installation) · [Quick start](#quick-start) · [MCP tools](#mcp-tools) · [CLI](#cli) · [Plugin options](#plugin-options) · [Credits ↔ token model](#credits--token-model) · [Data, deduplication and migration](#data-deduplication-and-migration) · [FAQ](#faq) · [Privacy and security](#privacy-and-security) · [Development and contributing](#development-and-contributing)
+**Contents**: [How it works](#how-it-works) · [Requirements](#requirements) · [Installation](#installation) · [Quick start](#quick-start) · [Web sign-in](#web-sign-in) · [MCP tools](#mcp-tools) · [CLI](#cli) · [Plugin options](#plugin-options) · [Credits ↔ token model](#credits--token-model) · [Data, deduplication and migration](#data-deduplication-and-migration) · [FAQ](#faq) · [Privacy and security](#privacy-and-security) · [Development and contributing](#development-and-contributing)
 
 ## How it works
 
@@ -101,17 +103,78 @@ You can also verify locally:
 node refresh.mjs --days 7 --config-dir <Magpie config dir>
 ```
 
+## Web sign-in
+
+Since Qoder 1.1.86, local session jsonl files no longer record `message.usage` (every `token` field is 0), and the credit-history endpoint rejects the plugin's existing `dt-` / `jt-` tokens with a plain 401 `Unauthorized`. The only remaining source for that usage is the **web session**.
+
+`magpie-qoder-usage_login`:
+
+1. launches Edge / Chrome with its own profile directory (`~/.qoder-usage/browser`) and opens `https://qoder.com/account/usage`;
+2. you sign in normally in that window (the plugin never sees your password);
+3. it reads that session's cookies (including HttpOnly) over the DevTools protocol and saves them to `~/.qoder-usage/cookie.txt` (mode `0600`);
+4. it verifies the cookie against the real endpoint, backfills the last N days, and closes the window.
+
+```text
+Call magpie-qoder-usage_login with days=30
+```
+
+| Param | Type | Default | Meaning |
+|---|---|---|---|
+| `days` | number | plugin option (30) | how many days to backfill |
+| `timeoutSeconds` | number | `240` | how long to wait; the window stays open on timeout, rerun after signing in |
+| `browser` | `auto` \| `edge` \| `chrome` | `auto` | which browser to open |
+| `clear` | boolean | `false` | drop the saved cookie first |
+| `report` | boolean | `true` | write the backfill into `usage.jsonl` |
+
+Notes:
+
+- **No window when already signed in** — a working cookie is reused and only the backfill runs;
+- **Expired cookie** — the plugin's page says “Signed out — sign in again”, and its button repeats the sign-in; the `login` tool does the same;
+- **Your daily browser is never touched** — Chromium cookie databases are locked by the running browser and, since Chrome / Edge 127, app-bound encrypted. The dedicated profile exists only for this sign-in;
+- **Anonymous cookies do not count** — Qoder hands out cookies before sign-in too; the plugin only accepts a cookie that actually reads the history.
+
+### The plugin page: sign-in state, and signing in again
+
+The plugin adds a page to Magpie's sidebar, **Qoder Usage** (`magpie.page`, local port `3498`). It shows:
+
+| What | Meaning |
+|---|---|
+| status dot and one line | signed in · cookie works / **signed out — sign in again** / not signed in yet / cannot tell (network problem) |
+| Imported today, Last 7 days | rows with `agent=qoder` in `usage.jsonl`, cut at +08:00 days |
+| Qoder rows in the ledger | every Qoder row in this ledger, plus the latest one's time |
+| the sign-in button | while signed out or never signed in, runs the same flow as the `login` tool: open the browser → wait → verify → save the cookie → backfill the last 30 days |
+
+The status line follows the phases (opening the browser → waiting for you to sign in → verifying → backfilling). Closing the window stops it; retry after it times out.
+
+One implementation note: a Magpie plugin page runs in a scripts-only sandbox (`connect-src 'none'`), so it can neither fetch nor start a process — it cannot sign in by itself. The plugin therefore runs a small service in its host, listening on `127.0.0.1:3498` only (`page-server.mjs`), and the page talks to that. Every `/api` call carries a key injected into the page's HTML (fresh per start, never written to disk), so another page on this machine can neither read the status nor start a sign-in. If the port is taken, change the `port` option; a service that cannot start only costs you the page — hooks and tools keep working.
+
+
+### Shape of the web history
+
+| Behaviour | How the plugin handles it |
+|---|---|
+| `date_range` is ignored (`2d` / `7d` / `30d` return the same full history) | filters client-side on `time`; `dropped` reports how many rows were cut |
+| `time` is a **millisecond integer**, not a string | everything goes through `toMs`, which accepts both |
+| every row carries `session_id` | the ledger `session` uses it, so Qoder sessions line up with the native ones in Usage → Sessions |
+| most rows are `kind: "Not Charged"` (`credits: 0`, `original_credits` holds the reference value) | tokens are derived on the **original** basis, otherwise those rows have `basis = 0` and would be dropped entirely |
+| `cost` is the charged USD, `original_cost` the reference price | the ledger prefers `cost` and only falls back when it is missing, so free calls are not booked as spend |
+
 ## MCP tools
 
 Magpie exposes these on its MCP server at `/mcp/magpie/tools`, named `<plugin-short-name>_<tool>`:
 
 | Tool | Purpose |
 |---|---|
+| `magpie-qoder-usage_login` | Open a dedicated browser, sign in to qoder.com, save the web session cookie, and backfill the last N days of credit history |
 | `magpie-qoder-usage_usage` | Fetch Qoder usage (or read an offline JSON file), infer prompt / output tokens, and append per-request records to `usage.jsonl` |
 | `magpie-qoder-usage_estimate` | Estimate prompt / output tokens from credits, h and output tokens; applies the historical multiplier when `model` is given |
 | `magpie-qoder-usage_calibrate` | Re-calibrate A/B/C from 3+ SSE probes; if probes used another model, pass `model` to normalize back to the Flash baseline |
 
-All three accept `format: markdown | json` (default `markdown`).
+All four accept `format: markdown | json` (default `markdown`).
+
+### `magpie-qoder-usage_login`
+
+Arguments are listed under [Web sign-in](#web-sign-in). Once signed in, the cookie lives in `~/.qoder-usage/cookie.txt` and the `usage` tool plus the gateway hook pick it up automatically.
 
 ### `magpie-qoder-usage_usage`
 
@@ -233,6 +296,7 @@ magpie plugin options magpie-qoder-usage '{"autoImport": true, "intervalMinutes"
 | `reportToUsage` | `true` | Write Qoder usage into `usage.jsonl` |
 | `autoImport` | `true` | Let the gateway hook import periodically |
 | `intervalMinutes` | `5` | Auto-import interval in minutes |
+| `port` | `3498` | Port of the plugin page's local service (loopback only; change it when taken) |
 | `usageLog` | auto | Explicit `usage.jsonl` path (default `<config dir>/usage.jsonl`) |
 
 `localDirs` example:
@@ -271,6 +335,7 @@ prompt = (credits / factor − C×out) / [A(1−h) + B·h]
 - `credits` is the discounted/paid amount and `original_credits` is the pre-discount list price. When inferring from `original_credits`, `factor` must be scaled by `original_credits / credits`; otherwise promo rows are overstated (e.g. Qwen4's 5× discount);
 - output tokens cannot be uniquely derived from credits. When local prompt is available, they are solved from the residual `credits − input cost` at that model's price; without a reliable price they are set to 0;
 - `h` is derived from the measured input price of small-output samples, falling back to `0.98`;
+- `factor` priority: explicit `modelFactors` > local measurement > built-in measured table (`Sonus: 200`) > official multiplier ÷ 0.1;
 - models with neither an official multiplier nor measured samples are marked uncalibrated; their output is excluded from token totals instead of being treated as Flash.
 
 ### billable and cost
@@ -294,13 +359,14 @@ The plugin ships the official table and picks the multiplier **as of each reques
 
 | Model | Multiplier | Notes |
 |---|---:|---|
-| Qwen4-Max-Preview (formerly QoDuck) | `0.5×` → `0.1×` → `0.4×` | 20% promo `0.1×` from 11-11; back to `0.4×` from 11-16 10:00 |
-| Qwen4-Max | `0.5×` → `0.1×` → `0.4×` | Same as above |
+| Qwen4-Max-Preview (formerly QoDuck) | `0.5×` → `0.1×` | the 20% promo `0.1×` from 11-11, and **it stays `0.1×`**; a different model from Qwen4-Max |
+| Qwen4-Max | `0.5×` → `0.1×` → `0.4×` | `0.1×` from 11-11; back to `0.4×` from 11-16 10:00 |
 | Qwen3.8-Max / DeepSeek-V4-Pro / Auto | `0.5×` | |
 | Qwen3.8-Flash / DeepSeek-Flash / GLM-5.3-Flash etc. | `0.1×` | Calibration baseline |
 | GLM-5.3 / Kimi-K2.8-Preview | `0.8×` | |
 | Kimi-K3.1-Pro | `1.0×` | |
 | Step-5-Preview | `0.3×` | |
+| Sonus | `8×` | Raised from `3.2×` on 2026-09-21; `80×` relative to Flash. Measured per-token ratio is `200×` — see below |
 
 > To override a built-in multiplier, use `modelFactors` with values **relative to Flash**; e.g. `{"Qwen4-Max-Preview":4}` equals `0.4×`.
 
@@ -313,14 +379,17 @@ Measured on ~23k real local sessions (using only requests with tiny outputs, whe
 | Model | Official | Measured vs. Flash | Difference |
 |---|---:|---:|---|
 | Qwen4-Max-Preview | `0.1×` | `0.56×` | nominal `1×`, actually 56% more expensive |
-| Qwen4-Max-Preview | `0.4×` | `1.15×` | nominal `4×`, actually only 15% more |
+| Qwen4-Max | `0.4×` | `1.15×` | nominal `4×`, actually only 15% more |
 | DeepSeek-Flash | `0.1×` | `0.72×` | actually 28% cheaper |
 | Qwen3.8-Max | `0.5×` | `13.0×` | nominal `5×`, actually 13× more |
+| Sonus | `8×` | `200×` | nominal `80×`, actually ~`200×` — off by 2.5× |
+
+Sonus has a sample that can be cross-checked: in the 11-13 Sonus session, local `context_usage_ratio × 1M` measured **5.136M** prompt and **807.7** credits, while the web recorded **847.7** credits for the same session. Inverting at `80×` gives **12.98M** prompt (+153%); at `200×` it gives **5.17M** (+0.7%). So Sonus tokens are converted at `200×`, while the official `8×` is kept for display.
 
 So the plugin uses a **two-track** approach:
 
 1. **With local session data (default):** group by `model + multiplier at the time`, measure each model's median unit price relative to Flash on small-output requests, then convert. Overall deviation in the measured window is **0.0%**, versus **+126%** using official multipliers alone.
-2. **Without local data:** fall back to the official table and label the result as approximate.
+2. **Web/API-only data:** use the built-in measured table `MODEL_TOKEN_FACTOR` (currently only `Sonus: 200`), and fall back to the official table for the rest, labelling the result as approximate.
 
 Effects:
 
@@ -345,12 +414,12 @@ Records carry no `source`, so Magpie treats them as local calls:
 |---|---|
 | `agent` | `qoder` / `qoder-cn` |
 | `provider` | `qoder` / `qoder-cn` |
-| `model` | `qfmodel` → `Qwen3.8-Flash`, `qmodel_latest` → `Qwen4-Max-Preview`, `dfmodel` → `DeepSeek-Flash`, etc. |
-| `in` / `cache_read` / `out` | Inferred from local `credits` + `context_usage_ratio` + model multiplier |
-| `cost` | `credits × $0.009523` |
-| `session` | Qoder's own `sessionId`, aligned with Usage → Sessions |
+| `model` | `qfmodel` → `Qwen3.8-Flash`, `qmodel_latest` → `Qwen4-Max-Preview`, `dfmodel` → `DeepSeek-Flash`, `smodel` → `Sonus`, etc. |
+| `in` / `cache_read` / `out` | Inferred from `credits` + `context_usage_ratio` (local) or a per-operation output prior (web), plus the model multiplier |
+| `cost` | The API's charged `cost` for web rows, otherwise `credits × $0.009523` |
+| `session` | Qoder's own `sessionId` for local rows; web rows use the API's `session_id`, or `qoder-api-<cli\|ide>-<date>` when it is missing |
 
-Local Qoder data is per-request; Qoder's API history is aggregated per operation. The plugin prefers local data, so Requests shows one row per request. Only when no local data exists does it fall back to operation-level records (with a synthesized date-based `session`).
+Local data is per-request, the web history is per-operation, and their `session` values follow the source. The hook imports whatever source is available for that cycle and never both at once — the web history already covers the calls the local scan would see request by request.
 
 ### Deduplication and migration
 
@@ -380,9 +449,15 @@ If you also route agents through Magpie's Qoder provider using `qoder/...` model
 
 No. The plugin registers no provider and only reads `plugin-auth.json` written by the existing Qoder plugin. If the login expires, sign in again under Providers; the plugin picks up the new account automatically.
 
+Reading the **credit history** does need one [web sign-in](#web-sign-in): those `dt-` / `jt-` tokens can only read quota, and the history endpoint answers 401.
+
 **Q: Credits history is unreadable. What now?**
 
-The tool falls back to the quota endpoint automatically. For detailed token inference, use `inputFile` or configure the optional `cookieFile`.
+Run `magpie-qoder-usage_login` first. Without a web session the tool falls back to the quota endpoint; `inputFile` still works for offline token inference.
+
+**Q: Why are Qoder prompt tokens in the hundreds of millions?**
+
+Because every agent turn re-sends the whole context, and 98% of it hits cache. The web history has one row per *operation*, and one operation may contain dozens of turns, so `cache_read` accumulates to very large numbers — that replay really happened, it is not double counting. Output has no per-turn data, so it gets a per-operation prior and comes out low.
 
 **Q: Why don't Qoder calls show up in Usage → Context?**
 
@@ -398,10 +473,11 @@ Yes. Both `~/.qoder/projects` and `~/.qoder-cn/projects` are scanned by default,
 
 ## Privacy and security
 
-- **No cookies by default.** The login lives in Magpie's `plugin-auth.json`, managed by the existing Qoder plugin. This plugin only reads it — it never copies it, logs it, or returns it from a tool.
+- **Cookies stay on this machine.** Web sign-in saves the session cookie to `~/.qoder-usage/cookie.txt` (mode `0600`), used only for local calls to Qoder. It is never logged, never returned from a tool, never uploaded. `cookie.txt` is git-ignored — **never commit it or paste it into an issue**.
+- **No cookies by default.** Without a sign-in the plugin only uses the login in `plugin-auth.json` for quota, and parses local sessions on disk.
+- **Your daily browser is never touched.** Sign-in uses a dedicated profile at `~/.qoder-usage/browser`; the main browser profile is not read.
 - **No local data uploaded.** Local sessions are parsed on disk only and are never sent to a third party.
-- **Optional cookies.** Web cookies are read only when `cookieFile` / `cookie` is configured. `cookie.txt` is git-ignored — **never commit cookies or paste them into an issue**.
-- **Host privileges.** The plugin runs inside Magpie's Bun host with host privileges. Only install code you trust.
+- **Host privileges.** The plugin runs inside Magpie's host with host privileges. Only install code you trust.
 
 ## Development and contributing
 

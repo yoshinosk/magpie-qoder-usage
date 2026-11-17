@@ -8,36 +8,42 @@
 
 本插件是 Magpie 的 Qoder 用量插件：把 Qoder 的 Credits 花销与 token 用量折算成 Magpie 的用量记录，并提供用量查询、token 估算与系数标定三组工具，用来核对 Qoder 的实际消耗与花销构成。
 
-- **复用现有 Qoder 登录**：不重复登录、不手填 Cookie；
-- **自动导入本地用量**：网关钩子定时读取 `~/.qoder/projects`、`~/.qoder-cn/projects` 的逐请求记录，写进 Magpie 的 `usage.jsonl`；
-- **按真实会话合计**：记录不带 `source: "reported"`，与网关调用一起出现在「用量 → 概况 / 请求 / 会话」，按 Qoder 的 session id 分组；
+- **网页登录一次**：`login` 工具弹出独立浏览器窗口，登录后自动保存网页会话 Cookie，之后用它读账号级 credits 历史；
+- **自动导入用量**：网关钩子定时把网页 credits 历史（或本地逐请求记录）写进 Magpie 的 `usage.jsonl`；
+- **按真实会话合计**：记录不带 `source: "reported"`，与网关调用一起出现在「用量 → 概况 / 请求 / 会话」；
 - **带 token 推断工具**：prompt 优先取自本地 `context_usage_ratio`，接口数据才由实付 credits 反推；支持模型倍率与限时调价；
-- **纯本地、可选联网**：不配 Cookie 也能工作，数据不上传任何第三方服务。
+- **纯本地、可选联网**：不登录也能工作，数据不上传任何第三方服务。
+
+> **Qoder 1.1.86 起本地会话不再写 `message.usage`**，`token` 字段恒为 0。这类用量只能靠网页的 credits 历史推算，所以本插件加了「网页登录」。详见[网页登录](#网页登录)。
 
 > 非官方社区插件，与 Qoder、Magpie 官方无隶属关系。Qoder 的接口和本地数据格式可能随时变化，遇到问题请提 Issue。
 
-**目录**：[工作原理](#工作原理) · [前置条件](#前置条件) · [安装](#安装) · [快速开始](#快速开始) · [MCP 工具](#mcp-工具) · [命令行](#命令行) · [插件选项](#插件选项) · [Token 与 credits 换算](#token-与-credits-换算) · [数据、去重与迁移](#数据去重与迁移) · [常见问题](#常见问题) · [隐私与安全](#隐私与安全) · [开发与贡献](#开发与贡献)
+**目录**：[工作原理](#工作原理) · [前置条件](#前置条件) · [安装](#安装) · [快速开始](#快速开始) · [网页登录](#网页登录) · [MCP 工具](#mcp-工具) · [命令行](#命令行) · [插件选项](#插件选项) · [Token 与 credits 换算](#token-与-credits-换算) · [数据、去重与迁移](#数据去重与迁移) · [常见问题](#常见问题) · [隐私与安全](#隐私与安全) · [开发与贡献](#开发与贡献)
 
 ## 工作原理
 
 ```text
-Qoder CLI / IDE
-      │  写入逐请求记录（credits、上下文占比、模型、sessionId）
-      ▼
-~/.qoder/projects/**/*.jsonl
-~/.qoder-cn/projects/**/*.jsonl
-      │  本插件的网关钩子定期扫描（默认每 5 分钟）
-      ▼
-<Magpie 配置目录>/usage.jsonl        ← Magpie 自己的用量账本
-      │
-      ▼
-用量 → 概况 / 请求 / 会话
+Qoder CLI / IDE                       Qoder 网页（账号级）
+      │  逐请求记录（1.1.86 起只剩 credits）      │  credits 历史接口
+      ▼                                        ▼
+~/.qoder/projects/**/*.jsonl        ~/.qoder-usage/cookie.txt
+      │                                        │
+      └──────────────┬─────────────────────────┘
+                     │  网关钩子定期导入（默认每 5 分钟）
+                     ▼
+       <Magpie 配置目录>/usage.jsonl        ← Magpie 自己的用量账本
+                     │
+                     ▼
+       用量 → 概况 / 请求 / 会话
 ```
 
-插件**不注册 provider、不做登录、不加页面**。它只做两件事：
+插件**不注册 provider、不做 provider 登录、不加页面**。它做三件事：
 
-1. 读取 Magpie 的 `plugin-auth.json`，复用现有 Qoder 插件保存的登录去查 credits 历史或额度；
-2. 把 Qoder 本地的逐请求用量追加到 Magpie 的 `usage.jsonl`。
+1. 读取 Magpie 的 `plugin-auth.json`，复用现有 Qoder 插件保存的登录去查额度；
+2. 用 `login` 工具拿到**网页**会话 Cookie（`~/.qoder-usage/cookie.txt`），读 credits 历史；
+3. 把用量追加到 Magpie 的 `usage.jsonl`。
+
+**两个数据源只取一个**：网页历史是账号级完整汇总，本地会话是逐请求明细。同一批调用在两处都存在，所以钩子每轮只导其中一边（网页可用就只用网页），避免重复计数。
 
 > 「用量 → 上下文」读的是经过 Magpie 网关的请求正文。Qoder 客户端直连 Qoder 的调用没有经过网关，因此只能在概况 / 请求 / 会话中合计 token，无法还原上下文构成。若要让 Qoder 调用进入「上下文」，需要让它走 Magpie 的 Qoder provider。
 
@@ -47,6 +53,7 @@ Qoder CLI / IDE
 |---|---|
 | Magpie | 宿主程序，提供插件系统与用量页 |
 | `@magpie-community/opencode-qoder-auth` | 负责 Qoder 登录、模型与额度卡；本插件复用它的登录 |
+| Edge 或 Chrome | 仅「网页登录」需要：用它打开登录页并抓取会话 Cookie |
 | Node.js ≥ 18 | 仅在直接运行 CLI 脚本时需要 |
 
 如果只在本插件内部使用，Magpie 自带运行时即可，无需单独安装 Node。
@@ -101,17 +108,80 @@ magpie plugin
 node refresh.mjs --days 7 --config-dir <Magpie 配置目录>
 ```
 
+## 网页登录
+
+Qoder 1.1.86 起，本地会话 jsonl 不再写 `message.usage`，`token` 字段恒为 0；credits 历史接口也不接受插件现有的 `dt-` / `jt-` 登录令牌（一律 401 `Unauthorized`）。这类用量只有一个来源：**网页会话**。
+
+`magpie-qoder-usage_login` 会：
+
+1. 用专用浏览器配置（`~/.qoder-usage/browser`）启动 Edge / Chrome，打开 `https://qoder.com/account/usage`；
+2. 你在窗口里正常登录（账号密码、扫码都行，插件不接触你的密码）；
+3. 登录后插件通过 DevTools 协议读取这次会话的 Cookie（含 HttpOnly），保存到 `~/.qoder-usage/cookie.txt`（权限 `0600`）；
+4. 拿这份 Cookie 真调一次接口验证，通过后回填最近 N 天的 credits 历史，并关掉登录窗口。
+
+```text
+调用 magpie-qoder-usage_login，days=30
+```
+
+| 参数 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `days` | number | 插件选项（30） | 回填最近多少天 |
+| `timeoutSeconds` | number | `240` | 等登录的秒数；超时会保留窗口，登录完再跑一次即可 |
+| `browser` | `auto` \| `edge` \| `chrome` | `auto` | 用哪个浏览器打开登录页 |
+| `clear` | boolean | `false` | 先丢弃已保存的 Cookie 再登录 |
+| `report` | boolean | `true` | 是否把回填结果写进 `usage.jsonl` |
+
+几点说明：
+
+- **登录过就不弹窗**：Cookie 仍有效时直接复用，只做回填；
+- **Cookie 过期**：插件页面会显示「登录已失效，需要重新登录」，点页面上的按钮即可；也可以调 `login` 工具重跑；
+- **不读你日常浏览器的 Cookie**：Chromium 的 Cookie 库被浏览器进程独占锁定，且 Chrome / Edge 127+ 起改用 app-bound 加密，外部解不开。专用配置目录只为这一次登录服务，不碰你的主配置；
+- **验证不过就一直等**：登录前站点也会给匿名 Cookie，插件必须拿到能读历史的会话才算成功，不会拿匿名 Cookie 蒙混过关。
+
+### 插件页面：登录状态与重新登录
+
+插件在 Magpie 侧栏的「插件」分组里带一个页面 **Qoder 用量**（`magpie.page`，本地端口 `3498`）。打开它就能看到：
+
+| 显示 | 含义 |
+|---|---|
+| 状态点 + 一句话 | 已登录 · Cookie 可用 / **登录已失效，需要重新登录** / 还没有登录过 / 无法确认（网络问题） |
+| 今天导入、近 7 天 | 账本 `usage.jsonl` 里 `agent=qoder` 的条数（按 +08:00 的日期切分） |
+| 账本里的 Qoder 记录 | 这个账本里 Qoder 的全部行数与最近一条的时间 |
+| 登录 / 重新登录按钮 | 失效或没登录时点它，走和 `login` 工具同一套流程：开浏览器 → 等待登录 → 验证 → 保存 Cookie → 回填最近 30 天 |
+
+点按钮后的进度会写在状态行里（正在打开浏览器 → 等待你在浏览器里登录 → 已拿到会话，正在验证 → 正在回填网页用量），登录窗口关掉就停下，超时后再点一次即可。
+
+实现上有一点值得说明：Magpie 的插件页面跑在只允许脚本的沙盒里（`connect-src 'none'`），既不能发请求也不能起进程，所以页面自己没法登录。插件因此在宿主里跑一个只监听 `127.0.0.1:3498` 的小服务（`page-server.mjs`），页面只和它说话；每个 `/api` 调用都要带页面 HTML 里注入的口令（每次启动重新生成，不落盘），别的网页既读不到状态也起不了登录。端口被别的程序占用时改 `port` 选项；页面服务起不来只影响这个页面，钩子和工具照常工作。
+
+
+### 网页历史的结构
+
+实测这条接口的几个特点，插件都做了对应处理：
+
+| 现象 | 处理 |
+|---|---|
+| `date_range` 参数不生效（`2d` / `7d` / `30d` 返回同一批全量历史） | 在客户端按 `time` 过滤，`dropped` 记录被剔除的条数 |
+| `time` 是**毫秒整数**而不是字符串 | 统一走 `toMs`，字符串和数字都认 |
+| 每行都有 `session_id` | 账本 `session` 直接用它，Qoder 的会话能在「用量 → 会话」里对上原生会话 |
+| 绝大多数行是 `kind: "Not Charged"`（`credits: 0`，`original_credits` 才是参考值） | 按**原始口径**折算 token，否则这些行 `basis=0` 会被整批丢掉，会话页就没有 token |
+| `cost` 是接口给的实付美元（`original_cost` 是参考价） | 账本 `cost` 优先用 `cost`；只有它缺失才退回 `original_cost`，避免把免费操作记成支出 |
+
 ## MCP 工具
 
 Magpie 会把工具挂到自己的 MCP 服务器 `/mcp/magpie/tools`，实际名字是 `<插件短名>_<工具>`：
 
 | 工具 | 作用 |
 |---|---|
+| `magpie-qoder-usage_login` | 打开独立浏览器登录 qoder.com，保存网页会话 Cookie，并回填最近 N 天的 credits 历史 |
 | `magpie-qoder-usage_usage` | 拉取 Qoder 用量（或读取离线 JSON），推断 prompt / 输出 token，并把逐请求记录写进 `usage.jsonl` |
 | `magpie-qoder-usage_estimate` | 给定 credits、h、输出 token，估算 prompt / 输出 token；给 `model` 时自动套当时倍率 |
 | `magpie-qoder-usage_calibrate` | 用 3 组以上 SSE 探针重新标定 A/B/C；探针用的是其他模型时给 `model` 会自动折算回 Flash 基准 |
 
-三个工具都支持 `format: markdown | json`（默认 `markdown`）。
+四个工具都支持 `format: markdown | json`（默认 `markdown`）。
+
+### `magpie-qoder-usage_login`
+
+参数见[网页登录](#网页登录)。登录成功后 Cookie 落在 `~/.qoder-usage/cookie.txt`，后续 `usage` 工具与网关钩子会自动使用它。
 
 ### `magpie-qoder-usage_usage`
 
@@ -233,6 +303,7 @@ magpie plugin options magpie-qoder-usage '{"autoImport": true, "intervalMinutes"
 | `reportToUsage` | `true` | 是否把 Qoder 用量写进 `usage.jsonl` |
 | `autoImport` | `true` | 网关钩子是否定时自动导入 |
 | `intervalMinutes` | `5` | 自动导入间隔（分钟） |
+| `port` | `3498` | 插件页面的本地服务端口（只监听 `127.0.0.1`；被占用时改这里） |
 | `usageLog` | 自动 | 直接指定 `usage.jsonl` 路径（默认 `<配置目录>/usage.jsonl`） |
 
 `localDirs` 示例：
@@ -271,6 +342,7 @@ prompt = (credits / factor − C×out) / [A(1−h) + B·h]
 - `credits` 是折扣后实付，`original_credits` 是折扣前原价。用 `original_credits` 反推时，`factor` 必须同步乘 `original_credits / credits`，否则促销行会被放大（例如 Qwen4 的 5 倍折扣）；
 - 输出 token 无法由 credits 唯一反解；本地有 prompt 时，用「credits − 输入成本」的残差按该模型单价反解，没有可靠单价时置 0；
 - `h` 由本地小输出样本的实测输入单价反解；没有本地数据时使用 `0.98`；
+- `factor` 的优先顺序：显式 `modelFactors` > 本地实测 > 内置实测表（`Sonus: 200`）> 官方系数 ÷ 0.1；
 - 没有官方倍率、也没有实测样本的模型标记为「未标定」，输出不计入 token 合计，不再按 Flash 处理。
 
 ### billable 与费用
@@ -294,12 +366,13 @@ Flash 等效 credits = credits ÷ factor
 
 | 模型 | 倍率 | 说明 |
 |---|---:|---|
-| Qwen4-Max-Preview（原 QoDuck） | `0.5×` → `0.1×` → `0.4×` | 11-11 上架限时 2 折 `0.1×`；11-16 10:00 起调回 `0.4×` |
-| Qwen4-Max | `0.5×` → `0.1×` → `0.4×` | 同上 |
+| Qwen4-Max-Preview（原 QoDuck） | `0.5×` → `0.1×` | 11-11 上架起限时 2 折 `0.1×`，**之后一直是 `0.1×`**；和 Qwen4-Max 是两个不同的模型 |
+| Qwen4-Max | `0.5×` → `0.1×` → `0.4×` | 11-11 起 `0.1×`；11-16 10:00 起调回 `0.4×` |
 | Qwen3.8-Max / DeepSeek-V4-Pro / Auto | `0.5×` | |
 | Qwen3.8-Flash / DeepSeek-Flash / GLM-5.3-Flash 等 | `0.1×` | 标定基准 |
-| GLM-5.3 / Kimi-K2.8-Preview | `0.8×` | |
-| Kimi-K3.1-Pro | `1.0×` | |
+| GLM-5.3 / Kimi-K2.8-Preview | `0.8×` | | |
+| Kimi-K3.1-Pro | `1.0×` | | |
+| Sonus | `8×` | 2026-09-21 由 `3.2×` 调到 `8×`；折算到 Flash 是 `80×`。逐 token 实测约 `200×`，见下节 |
 | Step-5-Preview | `0.3×` | |
 
 > 想覆盖内置倍率，用 `modelFactors`，值是**相对 Flash 的倍数**，例如 `{"Qwen4-Max-Preview":4}` 等于 `0.4×`。
@@ -313,14 +386,17 @@ Qoder 文档明确说明：参考系数「用于比较同类型任务下不同�
 | 模型 | 官方倍率 | 实测相对 Flash | 差多少 |
 |---|---:|---:|---|
 | Qwen4-Max-Preview | `0.1×` | `0.56×` | 名义 `1×`，实际贵 56% |
-| Qwen4-Max-Preview | `0.4×` | `1.15×` | 名义 `4×`，实际只贵 15% |
+| Qwen4-Max | `0.4×` | `1.15×` | 名义 `4×`，实际只贵 15% |
 | DeepSeek-Flash | `0.1×` | `0.72×` | 实际便宜 28% |
 | Qwen3.8-Max | `0.5×` | `13.0×` | 名义 `5×`，实际贵 13 倍 |
+| Sonus | `8×` | `200×` | 名义 `80×`，实际约 `200×`，差 2.5 倍 |
+
+Sonus 的实测有个可交叉验证的样本：11-13 那个 Sonus 会话里，本地 `context_usage_ratio × 1M` 量出 **5.136M** prompt、**807.7** credits；网页同一会话记 **847.7** credits。按 `80×` 反推会得到 **12.98M** prompt（+153%），按 `200×` 得到 **5.17M**（+0.7%）。所以 Sonus 的 token 折算用 `200×`，官方 `8×` 只用于展示。
 
 因此插件采用**双轨**策略：
 
 1. **有本地会话数据时（默认）**：按 `模型 + 当时倍率` 分组，用「小输出请求」的中位单价实测每个模型相对 Flash 的真实倍数，再做折算。实测窗口内整体偏差 **0.0%**，而纯用官方倍率会偏差 **+126%**；
-2. **没有本地数据时**：退回官方倍率表兜底，并在输出里标注「仅供参考」。
+2. **只有接口 / 网页数据时**：先用内置实测表 `MODEL_TOKEN_FACTOR`（目前只有 `Sonus: 200`），其余模型退回官方倍率表兜底，并在输出里标注「仅供参考」。
 
 影响范围：
 
@@ -345,12 +421,12 @@ Qoder 文档明确说明：参考系数「用于比较同类型任务下不同�
 |---|---|
 | `agent` | `qoder` / `qoder-cn` |
 | `provider` | `qoder` / `qoder-cn` |
-| `model` | `qfmodel` → `Qwen3.8-Flash`、`qmodel_latest` → `Qwen4-Max-Preview`、`dfmodel` → `DeepSeek-Flash` 等 |
-| `in` / `cache_read` / `out` | 由本地 `credits` + `context_usage_ratio` + 模型倍率推断 |
+| `model` | `qfmodel` → `Qwen3.8-Flash`、`qmodel_latest` → `Qwen4-Max-Preview`、`dfmodel` → `DeepSeek-Flash`、`smodel` → `Sonus` 等 |
+| `in` / `cache_read` / `out` | 由 `credits` + `context_usage_ratio`（本地）或按条数先验（网页）+ 模型倍率推断 |
 | `cost` | `credits × $0.009523` |
-| `session` | Qoder 自己的 `sessionId`，与「用量 → 会话」对齐 |
+| `session` | 本地行是 Qoder 自己的 `sessionId`；网页行用接口的 `session_id`，缺失时按 `qoder-api-<cli\|ide>-<日期>` 分组 |
 
-本地 Qoder 数据是逐请求的，Qoder API 历史是操作级聚合。本插件优先使用本地数据，所以「请求」里看到的是逐请求行；没有本地数据时才用操作级回退（`session` 用日期合成）。
+**本地数据是逐请求的，网页历史是操作级聚合**，两边的 `session` 也不一样。钩子优先用网页历史（它覆盖本地已经没有的部分），两者在同一轮不会同时导入。
 
 ### 去重与迁移
 
@@ -380,9 +456,15 @@ Qoder 文档明确说明：参考系数「用于比较同类型任务下不同�
 
 不需要。本插件不注册 provider，只读取现有 Qoder 插件保存的 `plugin-auth.json`。若登录失效，先在「供应商」里重新登录，本插件会自动读到新账号。
 
+但要读 **credits 历史**还必须做一次[网页登录](#网页登录)：那份 `dt-` / `jt-` 令牌只能读额度，读历史一律 401。
+
 **Q：读不到 credits 历史怎么办？**
 
-工具会自动回退到额度接口。需要详细 token 推断时，使用 `inputFile`，或配置可选的 `cookieFile`。
+先跑 `magpie-qoder-usage_login`。工具会在没有网页会话时自动回退到额度接口；需要详细 token 推断时也可以用 `inputFile`。
+
+**Q：为什么 Qoder 的 prompt token 动辄上亿？**
+
+因为 agent 每一轮都会把整段上下文重新发一遍，其中 98% 命中缓存。网页历史是「一次操作」一行，一次操作里可能几十轮，所以 `cache_read` 会累加到很大的量——这是真实发生的重放量，不是重复计数。输出 token 没有逐轮数据，只能按操作条数给经验先验，所以偏小。
 
 **Q：为什么「用量 → 上下文」里没有 Qoder 的请求？**
 
@@ -398,10 +480,11 @@ Qoder 文档明确说明：参考系数「用于比较同类型任务下不同�
 
 ## 隐私与安全
 
-- **默认不读 Cookie**：登录态由现有 Qoder 插件保存在 Magpie 的 `plugin-auth.json`；本插件只读取，不复制、不写日志、不放进工具返回值。
+- **Cookie 只在本机**：网页登录会把会话 Cookie 存到 `~/.qoder-usage/cookie.txt`（`0600`），只用于本机请求 Qoder 接口，不进日志、不进工具返回值、不上传。`cookie.txt` 已在 `.gitignore` 中，**不要提交到仓库或贴到 Issue 里**。
+- **默认不读 Cookie**：没有登录过时插件只用 `plugin-auth.json` 里的登录去读额度；本地会话只在磁盘上解析。
+- **不读你日常浏览器的 Cookie**：登录用的是专用配置目录 `~/.qoder-usage/browser`，不解析你的主浏览器配置。
 - **不发送本地数据**：本地会话只在磁盘上解析，不会上传到任何第三方服务。
-- **可选 Cookie**：只有配置 `cookieFile` / `cookie` 时才会读取网页 Cookie；`cookie.txt` 已在 `.gitignore` 中，**不要把 Cookie 提交到仓库或贴到 Issue 里**。
-- **宿主权限**：插件运行在 Magpie 的 Bun 宿主中，拥有宿主权限，只安装可信代码。
+- **宿主权限**：插件运行在 Magpie 的宿主中，拥有宿主权限，只安装可信代码。
 
 ## 开发与贡献
 
