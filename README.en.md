@@ -359,7 +359,7 @@ The plugin ships the official table and picks the multiplier **as of each reques
 
 | Model | Multiplier | Notes |
 |---|---:|---|
-| Qwen4-Max-Preview (formerly QoDuck) | `0.5×` → `0.1×` → `0.5×` | the 20% promo `0.1×` from 11-11; back to the `0.5×` list price from 11-16 10:00. Rows with `discount_factor=1` in web history are list-price rows and must not keep using `0.1×` |
+| Qwen4-Max-Preview (formerly QoDuck) | `0.5×` → `0.1×` | the 20% promo `0.1×` from 11-11, still `0.1×` today; a different model from Qwen4-Max |
 | Qwen4-Max | `0.5×` → `0.1×` → `0.4×` | `0.1×` from 11-11; back to `0.4×` from 11-16 10:00 |
 | Qwen3.8-Max / DeepSeek-V4-Pro / Auto | `0.5×` | |
 | Qwen3.8-Flash / DeepSeek-Flash / GLM-5.3-Flash etc. | `0.1×` | Calibration baseline |

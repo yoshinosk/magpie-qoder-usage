@@ -1,6 +1,6 @@
 {
   "name": "magpie-qoder-usage",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Magpie plugin: Qoder credits, quota and token inference, imported into Magpie's Usage tabs",
   "type": "module",
   "main": "./index.mjs",

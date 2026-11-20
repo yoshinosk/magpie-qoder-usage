@@ -104,17 +104,15 @@ const MODEL_MULTIPLIER = {
 
 /**
  * 限时折扣 / 调价：按请求时间取当时的倍率（时间用 +08:00）。
- * Qwen4-Max-Preview 和 Qwen4-Max 是两个不同的模型，调价也不同步：
- *   - Qwen4-Max-Preview（原匿名 QoDuck）：11-11 上架限时 0.1×，11-16 10:00 起恢复原价 0.5×；
+ * Qwen4-Max-Preview 和 Qwen4-Max 是两个不同的模型：
+ *   - Qwen4-Max-Preview（原匿名 QoDuck）：11-11 起限时 0.1×，目前仍是 0.1×；
  *   - Qwen4-Max：11-11 起 0.1×，11-16 10:00 起调回 0.4×。
- * 网页历史还带 discount_factor；有折扣字段时以「标准价 × 本行折扣」为准。
  * 命中不到 schedule 时回落到 MODEL_MULTIPLIER。
  */
 const MULTIPLIER_SCHEDULE = {
   'Qwen4-Max-Preview': [
     { from: 0, multiplier: 0.5 },
     { from: Date.parse('2026-11-11T00:00:00+08:00'), multiplier: 0.1 },
-    { from: Date.parse('2026-11-16T10:00:00+08:00'), multiplier: 0.5 },
   ],
   'Qwen4-Max': [
     { from: 0, multiplier: 0.5 },
@@ -128,25 +126,9 @@ const MULTIPLIER_SCHEDULE = {
 };
 
 /**
- * 网页 credits 历史里每条操作都带 discount_factor（1=原价，0.2=限时 8 折）。
- * 接口的倍率是按「当时的标准价」打折，而不是永远停在某个调价档位：
- * Qwen4-Max-Preview 的原价是 0.5×，11-11 之后出现 0.2 的折扣行（=0.1×），
- * 11-16 之后又出现 discount_factor=1 的行——这时如果还按 0.1× 反推，
- * 单条 100M 级的操作会被放大成 500M，7 天/30 天合计就会虚高。
- * 有 discount_factor 时以「标准价 × 该行折扣」为准，没有才回落到时间表。
+ * 网页 credits 历史里的 discount_factor 只用于展示折扣信息，不能当成「恢复原价」。
+ * Qwen4-Max-Preview 当前实际倍率仍是 0.1×；之前把它按 0.5× 反推是错的。
  */
-const WEB_STANDARD_MULTIPLIER = {
-  'Qwen4-Max-Preview': 0.5,
-};
-
-/** 网页行的实际倍率：标准价 × 本行 discount_factor；没有折扣字段时返回 null。 */
-function webDiscountedMultiplier(model, discountFactor) {
-  const label = MODEL_LABEL[model] || model;
-  const discount = Number(discountFactor);
-  const standardKey = findModelKey(WEB_STANDARD_MULTIPLIER, label);
-  if (!standardKey || !Number.isFinite(discount) || !(discount > 0) || discount > 1.000001) return null;
-  return WEB_STANDARD_MULTIPLIER[standardKey] * discount;
-}
 
 /** 本地会话里的模型 key → 官方显示名。 */
 const MODEL_LABEL = {
@@ -901,7 +883,7 @@ function multiplierKey(model, ts = 0) {
 function makeFactorResolver({ modelFactors = {}, observed = null } = {}) {
   const flashRate = observed?.flashRate > 0 ? observed.flashRate : null;
 
-  return function factorOf(model, ts = 0, discountFactor = null) {
+  return function factorOf(model, ts = 0) {
     const label = MODEL_LABEL[model] || model;
 
     const overrideKey = findModelKey(modelFactors, label) || findModelKey(modelFactors, model);
@@ -915,11 +897,6 @@ function makeFactorResolver({ modelFactors = {}, observed = null } = {}) {
         return clamp(rate / flashRate, 0.02, 400);
       }
     }
-
-    // 网页历史带每条操作的 discount_factor：标准价 × 本行折扣才是当时的实际倍率。
-    // 这比时间表更准，尤其是「限时折扣结束但时间表没跟上」的行。
-    const webMultiplier = webDiscountedMultiplier(model, discountFactor);
-    if (webMultiplier != null) return webMultiplier / BASE_MULTIPLIER;
 
     const measuredKey = findModelKey(MODEL_TOKEN_FACTOR, label) || findModelKey(MODEL_TOKEN_FACTOR, model);
     if (measuredKey && MODEL_TOKEN_FACTOR[measuredKey] > 0) return MODEL_TOKEN_FACTOR[measuredKey];
@@ -1106,9 +1083,6 @@ function multiplierNotes(rows, modelFactors = {}, observed = null) {
       const parts = points.slice(1).map((p) => `${timeText(p.from)} 起 ${round(p.multiplier, 3)}×`);
       notes.push(`${key} 按请求时间取当时倍率：${parts.join('，')}`);
     }
-    if (rows.some((r) => r.discount_factor != null && Number.isFinite(Number(r.discount_factor)))) {
-      notes.push('网页历史带 discount_factor 的操作按「标准价 × 本行折扣」折算，避免把原价行误当成 0.1× 限时价');
-    }
   }
   return notes;
 }
@@ -1221,7 +1195,7 @@ function buildStats(rows, { basis, hitRate, outputTokens, modelFactors, observed
     // 用原价反推时，factor 必须同步乘上 original/paid 的折扣比，否则会放大 5 倍。
     const discount = paid > 0 && original > 0 ? original / paid : 1;
     const ts = toMs(row.time) || 0;
-    const paidFactor = factorOf(row.model_category, ts, row.discount_factor);
+    const paidFactor = factorOf(row.model_category, ts);
     const factor = paidFactor == null ? null : basis === 'original' ? paidFactor * discount : paidFactor;
 
     const promptExact =
@@ -1255,7 +1229,7 @@ function buildStats(rows, { basis, hitRate, outputTokens, modelFactors, observed
       _original: original,
       _factor: factor,
       _paidFactor: paidFactor,
-      _multiplier: webDiscountedMultiplier(row.model_category, row.discount_factor) ?? modelMultiplier(row.model_category, ts),
+      _multiplier: modelMultiplier(row.model_category, ts),
       _promptExact: promptExact,
       _outTokens: outTokens,
       _prompt: prompt,
@@ -2234,7 +2208,7 @@ export const QoderUsagePlugin = async (input, options = {}) => {
             hitRate: config.defaultHitRate,
           });
           const apiFlashPaid = rows.reduce((s, r) => {
-            const f = apiFactorOf(r.model_category, toMs(r.time), r.discount_factor);
+            const f = apiFactorOf(r.model_category, toMs(r.time));
             const paid = paidCreditsOf(r);
             return s + (f && f > 0 ? paid / f : paid);
           }, 0);

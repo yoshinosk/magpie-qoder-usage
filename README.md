@@ -366,7 +366,7 @@ Flash 等效 credits = credits ÷ factor
 
 | 模型 | 倍率 | 说明 |
 |---|---:|---|
-| Qwen4-Max-Preview（原 QoDuck） | `0.5×` → `0.1×` → `0.5×` | 11-11 上架起限时 2 折 `0.1×`；11-16 10:00 起恢复原价 `0.5×`。网页历史里的 `discount_factor=1` 行按原价算，不能继续套 `0.1×` |
+| Qwen4-Max-Preview（原 QoDuck） | `0.5×` → `0.1×` | 11-11 起限时 2 折 `0.1×`，目前仍是 `0.1×`；和 Qwen4-Max 是两个不同的模型 |
 | Qwen4-Max | `0.5×` → `0.1×` → `0.4×` | 11-11 起 `0.1×`；11-16 10:00 起调回 `0.4×` |
 | Qwen3.8-Max / DeepSeek-V4-Pro / Auto | `0.5×` | |
 | Qwen3.8-Flash / DeepSeek-Flash / GLM-5.3-Flash 等 | `0.1×` | 标定基准 |
