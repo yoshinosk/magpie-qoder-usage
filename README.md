@@ -187,7 +187,7 @@ Magpie 会把工具挂到自己的 MCP 服务器 `/mcp/magpie/tools`，实际名
 
 | 参数 | 类型 | 默认 | 说明 |
 |---|---|---|---|
-| `days` | number | 插件选项（30） | 统计最近多少天；`inputFile` 也按这个窗口过滤 |
+| `days` | number | 插件选项（30） | 统计最近多少个自然日；`days=1` 从今天 00:00 起算，`days=7` 从 6 天前 00:00 起算；`inputFile` 也按这个窗口过滤 |
 | `basis` | `original` \| `credits` | `credits` | 积分口径；token 推断固定按实付 credits，`original` 只影响原价列（内部会按折扣比折算） |
 | `includeLocal` | boolean | `true` | 是否扫描本地 Qoder 会话校准 h |
 | `inputFile` | string | 无 | 离线模式：读取已保存的接口 JSON |
@@ -366,7 +366,7 @@ Flash 等效 credits = credits ÷ factor
 
 | 模型 | 倍率 | 说明 |
 |---|---:|---|
-| Qwen4-Max-Preview（原 QoDuck） | `0.5×` → `0.1×` | 11-11 上架起限时 2 折 `0.1×`，**之后一直是 `0.1×`**；和 Qwen4-Max 是两个不同的模型 |
+| Qwen4-Max-Preview（原 QoDuck） | `0.5×` → `0.1×` → `0.5×` | 11-11 上架起限时 2 折 `0.1×`；11-16 10:00 起恢复原价 `0.5×`。网页历史里的 `discount_factor=1` 行按原价算，不能继续套 `0.1×` |
 | Qwen4-Max | `0.5×` → `0.1×` → `0.4×` | 11-11 起 `0.1×`；11-16 10:00 起调回 `0.4×` |
 | Qwen3.8-Max / DeepSeek-V4-Pro / Auto | `0.5×` | |
 | Qwen3.8-Flash / DeepSeek-Flash / GLM-5.3-Flash 等 | `0.1×` | 标定基准 |

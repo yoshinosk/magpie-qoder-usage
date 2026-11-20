@@ -180,7 +180,7 @@ Arguments are listed under [Web sign-in](#web-sign-in). Once signed in, the cook
 
 | Argument | Type | Default | Description |
 |---|---|---|---|
-| `days` | number | plugin option (30) | Window in days; `inputFile` is filtered by this window too |
+| `days` | number | plugin option (30) | Number of calendar days to include; `days=1` starts at today 00:00, `days=7` at 00:00 six days ago; `inputFile` is filtered by this window too |
 | `basis` | `original` \| `credits` | `credits` | Credits basis; token inference always uses paid credits, `original` only changes the list-price columns |
 | `includeLocal` | boolean | `true` | Scan local Qoder sessions to calibrate h |
 | `inputFile` | string | none | Offline mode: read a saved API JSON file |
@@ -359,7 +359,7 @@ The plugin ships the official table and picks the multiplier **as of each reques
 
 | Model | Multiplier | Notes |
 |---|---:|---|
-| Qwen4-Max-Preview (formerly QoDuck) | `0.5×` → `0.1×` | the 20% promo `0.1×` from 11-11, and **it stays `0.1×`**; a different model from Qwen4-Max |
+| Qwen4-Max-Preview (formerly QoDuck) | `0.5×` → `0.1×` → `0.5×` | the 20% promo `0.1×` from 11-11; back to the `0.5×` list price from 11-16 10:00. Rows with `discount_factor=1` in web history are list-price rows and must not keep using `0.1×` |
 | Qwen4-Max | `0.5×` → `0.1×` → `0.4×` | `0.1×` from 11-11; back to `0.4×` from 11-16 10:00 |
 | Qwen3.8-Max / DeepSeek-V4-Pro / Auto | `0.5×` | |
 | Qwen3.8-Flash / DeepSeek-Flash / GLM-5.3-Flash etc. | `0.1×` | Calibration baseline |

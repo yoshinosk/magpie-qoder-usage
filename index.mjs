@@ -105,14 +105,16 @@ const MODEL_MULTIPLIER = {
 /**
  * 限时折扣 / 调价：按请求时间取当时的倍率（时间用 +08:00）。
  * Qwen4-Max-Preview 和 Qwen4-Max 是两个不同的模型，调价也不同步：
- *   - Qwen4-Max-Preview（原匿名 QoDuck）：11-11 上架限时 2 折 0.1×，**之后一直是 0.1×**；
+ *   - Qwen4-Max-Preview（原匿名 QoDuck）：11-11 上架限时 0.1×，11-16 10:00 起恢复原价 0.5×；
  *   - Qwen4-Max：11-11 起 0.1×，11-16 10:00 起调回 0.4×。
+ * 网页历史还带 discount_factor；有折扣字段时以「标准价 × 本行折扣」为准。
  * 命中不到 schedule 时回落到 MODEL_MULTIPLIER。
  */
 const MULTIPLIER_SCHEDULE = {
   'Qwen4-Max-Preview': [
     { from: 0, multiplier: 0.5 },
     { from: Date.parse('2026-11-11T00:00:00+08:00'), multiplier: 0.1 },
+    { from: Date.parse('2026-11-16T10:00:00+08:00'), multiplier: 0.5 },
   ],
   'Qwen4-Max': [
     { from: 0, multiplier: 0.5 },
@@ -125,12 +127,34 @@ const MULTIPLIER_SCHEDULE = {
   ],
 };
 
+/**
+ * 网页 credits 历史里每条操作都带 discount_factor（1=原价，0.2=限时 8 折）。
+ * 接口的倍率是按「当时的标准价」打折，而不是永远停在某个调价档位：
+ * Qwen4-Max-Preview 的原价是 0.5×，11-11 之后出现 0.2 的折扣行（=0.1×），
+ * 11-16 之后又出现 discount_factor=1 的行——这时如果还按 0.1× 反推，
+ * 单条 100M 级的操作会被放大成 500M，7 天/30 天合计就会虚高。
+ * 有 discount_factor 时以「标准价 × 该行折扣」为准，没有才回落到时间表。
+ */
+const WEB_STANDARD_MULTIPLIER = {
+  'Qwen4-Max-Preview': 0.5,
+};
+
+/** 网页行的实际倍率：标准价 × 本行 discount_factor；没有折扣字段时返回 null。 */
+function webDiscountedMultiplier(model, discountFactor) {
+  const label = MODEL_LABEL[model] || model;
+  const discount = Number(discountFactor);
+  const standardKey = findModelKey(WEB_STANDARD_MULTIPLIER, label);
+  if (!standardKey || !Number.isFinite(discount) || !(discount > 0) || discount > 1.000001) return null;
+  return WEB_STANDARD_MULTIPLIER[standardKey] * discount;
+}
+
 /** 本地会话里的模型 key → 官方显示名。 */
 const MODEL_LABEL = {
   qfmodel: 'Qwen3.8-Flash',
   qmodel_38max: 'Qwen3.8-Max',
   qmodel_preview: 'Qwen3.8-Max',
   qmodel_latest: 'Qwen4-Max-Preview',
+  qmodel_latest_preview: 'Qwen4-Max-Preview',
   qmodel_4max: 'Qwen4-Max',
   lmodel: 'QoDuck',
   dfmodel: 'DeepSeek-Flash',
@@ -165,6 +189,19 @@ function timeText(ts) {
   const d = new Date(ts);
   const p = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/**
+ * 统计窗口按「自然日」切，而不是滚动 24 小时。
+ * days=1 从今天 00:00 起算，days=7 从 6 天前 00:00 起算。
+ * 滚动窗口会把第 8 天的白天算进「7 天」，同一个筛选在一天里越晚查数字越小，
+ * 这正是之前 7 天/30 天看起来对不上的原因之一。
+ */
+function windowStartOf(days, now = Date.now()) {
+  const n = Math.max(1, Number(days) || 1);
+  const d = new Date(now);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime() - (n - 1) * 864e5;
 }
 
 function fmtInt(n) {
@@ -364,11 +401,11 @@ async function fetchHistories(config, headers, days, signal) {
   // 时间窗只能在客户端过滤。时间缺失的行保留，宁可多算也不静默丢数据。
   let picked = rows;
   let dropped = 0;
+  const windowStart = days > 0 ? windowStartOf(days, startedAt) : 0;
   if (days > 0) {
-    const cutoff = Date.now() - days * 864e5;
     picked = rows.filter((r) => {
       const t = toMs(r.time);
-      return !t || t >= cutoff;
+      return !t || t >= windowStart;
     });
     dropped = rows.length - picked.length;
   }
@@ -381,6 +418,8 @@ async function fetchHistories(config, headers, days, signal) {
     truncated,
     total: total || rows.length,
     dropped,
+    windowStart,
+    windowEnd: Date.now(),
   };
 }
 
@@ -862,7 +901,7 @@ function multiplierKey(model, ts = 0) {
 function makeFactorResolver({ modelFactors = {}, observed = null } = {}) {
   const flashRate = observed?.flashRate > 0 ? observed.flashRate : null;
 
-  return function factorOf(model, ts = 0) {
+  return function factorOf(model, ts = 0, discountFactor = null) {
     const label = MODEL_LABEL[model] || model;
 
     const overrideKey = findModelKey(modelFactors, label) || findModelKey(modelFactors, model);
@@ -876,6 +915,11 @@ function makeFactorResolver({ modelFactors = {}, observed = null } = {}) {
         return clamp(rate / flashRate, 0.02, 400);
       }
     }
+
+    // 网页历史带每条操作的 discount_factor：标准价 × 本行折扣才是当时的实际倍率。
+    // 这比时间表更准，尤其是「限时折扣结束但时间表没跟上」的行。
+    const webMultiplier = webDiscountedMultiplier(model, discountFactor);
+    if (webMultiplier != null) return webMultiplier / BASE_MULTIPLIER;
 
     const measuredKey = findModelKey(MODEL_TOKEN_FACTOR, label) || findModelKey(MODEL_TOKEN_FACTOR, model);
     if (measuredKey && MODEL_TOKEN_FACTOR[measuredKey] > 0) return MODEL_TOKEN_FACTOR[measuredKey];
@@ -1062,6 +1106,9 @@ function multiplierNotes(rows, modelFactors = {}, observed = null) {
       const parts = points.slice(1).map((p) => `${timeText(p.from)} 起 ${round(p.multiplier, 3)}×`);
       notes.push(`${key} 按请求时间取当时倍率：${parts.join('，')}`);
     }
+    if (rows.some((r) => r.discount_factor != null && Number.isFinite(Number(r.discount_factor)))) {
+      notes.push('网页历史带 discount_factor 的操作按「标准价 × 本行折扣」折算，避免把原价行误当成 0.1× 限时价');
+    }
   }
   return notes;
 }
@@ -1174,7 +1221,7 @@ function buildStats(rows, { basis, hitRate, outputTokens, modelFactors, observed
     // 用原价反推时，factor 必须同步乘上 original/paid 的折扣比，否则会放大 5 倍。
     const discount = paid > 0 && original > 0 ? original / paid : 1;
     const ts = toMs(row.time) || 0;
-    const paidFactor = factorOf(row.model_category, ts);
+    const paidFactor = factorOf(row.model_category, ts, row.discount_factor);
     const factor = paidFactor == null ? null : basis === 'original' ? paidFactor * discount : paidFactor;
 
     const promptExact =
@@ -1208,7 +1255,7 @@ function buildStats(rows, { basis, hitRate, outputTokens, modelFactors, observed
       _original: original,
       _factor: factor,
       _paidFactor: paidFactor,
-      _multiplier: modelMultiplier(row.model_category, ts),
+      _multiplier: webDiscountedMultiplier(row.model_category, row.discount_factor) ?? modelMultiplier(row.model_category, ts),
       _promptExact: promptExact,
       _outTokens: outTokens,
       _prompt: prompt,
@@ -1500,7 +1547,7 @@ function appendUsageRecords(logPath, records) {
   return records.length;
 }
 
-async function importUsageRecordsNow(records, { directory, logPath, stateFile } = {}) {
+async function importUsageRecordsNow(records, { directory, logPath, stateFile, refresh = false } = {}) {
   const dir = directory || process.cwd();
   const log = logPath || usageLogPath(dir);
   const state = stateFile || importedStatePath(dir);
@@ -1529,14 +1576,53 @@ async function importUsageRecordsNow(records, { directory, logPath, stateFile } 
     }
   }
   const pending = [];
+  const refreshable = [];
   for (const rec of records) {
     if (!rec || typeof rec.rid !== 'string' || !rec.rid.startsWith(USAGE_RID_PREFIX)) continue;
-    if (seen.has(rec.rid)) continue;
+    if (seen.has(rec.rid)) {
+      // 同一 rid 已经写过：统计口径修正后不能当作「已导入」直接跳过，
+      // 否则页面永远停留在旧的 600M。记下来，稍后原地重写。
+      if (refresh) refreshable.push(rec);
+      continue;
+    }
     seen.add(rec.rid);
     pending.push(rec);
   }
   const imported = appendUsageRecords(log, pending);
-  if (imported || !existing || existing.migrated !== true) {
+  let updated = 0;
+  if (refresh && refreshable.length && fs.existsSync(log)) {
+    try {
+      const text = fs.readFileSync(log, 'utf8');
+      const lines = text.split('\n');
+      const byRid = new Map(refreshable.map((rec) => [rec.rid, rec]));
+      for (let i = 0; i < lines.length; i += 1) {
+        if (!lines[i].includes(USAGE_RID_PREFIX)) continue;
+        let old;
+        try {
+          old = JSON.parse(lines[i]);
+        } catch {
+          continue;
+        }
+        const rec = byRid.get(old.rid);
+        if (!rec) continue;
+        const changed = ['t', 'model', 'in', 'out', 'cache_read', 'cost', 'session'].some(
+          (key) => String(old[key] ?? '') !== String(rec[key] ?? ''),
+        );
+        if (!changed) continue;
+        lines[i] = JSON.stringify(rec);
+        updated += 1;
+      }
+      if (updated) {
+        const tmp = `${log}.tmp-${process.pid}`;
+        fs.writeFileSync(tmp, lines.join('\n'), { encoding: 'utf8', mode: 0o600 });
+        fs.renameSync(tmp, log);
+      }
+    } catch {
+      // 账本正被别的进程写时重写会失败；报告本身仍用新口径，
+      // 下一次 refresh 会再试，不能因此让整次统计失败。
+    }
+  }
+  if (imported || updated || !existing || existing.migrated !== true) {
     try {
       saveRids(state, [...seen], existing?.migrated === true || !migrated.changed);
     } catch {
@@ -1544,7 +1630,14 @@ async function importUsageRecordsNow(records, { directory, logPath, stateFile } 
       // a log scan on the next run.
     }
   }
-  return { imported, skipped: records.length - imported, log, migrated: migrated.migrated, backup: migrated.backup };
+  return {
+    imported,
+    updated,
+    skipped: records.length - imported - updated,
+    log,
+    migrated: migrated.migrated,
+    backup: migrated.backup,
+  };
 }
 
 // In one plugin host, the background hook and a tool call can ask at the
@@ -1702,7 +1795,8 @@ function formatUsageMarkdown(result) {
   const t = result.tokens;
 
   const lines = [];
-  lines.push(`# Qoder 用量（最近 ${result.days} 天）`);
+  const win = result.window;
+  lines.push(`# Qoder 用量（${win?.label || `最近 ${result.days} 天`}）`);
   lines.push('');
   const sourceText =
     result.source === 'api'
@@ -1713,7 +1807,8 @@ function formatUsageMarkdown(result) {
         ? '本地 Qoder 会话'
         : `本地文件 ${result.file || ''}`;
   lines.push(`- 数据源：${sourceText}`);
-  lines.push(`- 时间范围：${o.开始时间 || '-'} ~ ${o.结束时间 || '-'}，共 ${o.覆盖天数} 天`);
+  if (win?.start && win?.end) lines.push(`- 统计窗口：${win.start} ~ ${win.end}（${win.label}）`);
+  lines.push(`- 数据范围：${o.开始时间 || '-'} ~ ${o.结束时间 || '-'}，共 ${o.覆盖天数} 天`);
   lines.push(`- 记录数：${o.记录数}`);
   if (result.truncated) lines.push('- 注意：接口分页已到上限，结果被截断，实际记录可能更多。');
   if (result.localOnly) {
@@ -1944,7 +2039,10 @@ export const QoderUsagePlugin = async (input, options = {}) => {
         args: {
           type: 'object',
           properties: {
-            days: { type: 'number', description: '最近多少天，默认使用插件选项（30）' },
+            days: {
+              type: 'number',
+              description: '统计最近多少个自然日：1=今天 00:00 起，7=6 天前 00:00 起；默认使用插件选项（30）',
+            },
             basis: {
               type: 'string',
               enum: ['original', 'credits'],
@@ -1991,7 +2089,7 @@ export const QoderUsagePlugin = async (input, options = {}) => {
 
           if (fetched.quotaOnly) {
             const localOnly = includeLocal
-              ? scanAllLocalUsage(config, Date.now() - Math.max(1, days) * 864e5, Date.now(), ctx.abort, {
+              ? scanAllLocalUsage(config, windowStartOf(days), Date.now(), ctx.abort, {
                   hitRate: config.defaultHitRate,
                 })
               : null;
@@ -2030,7 +2128,11 @@ export const QoderUsagePlugin = async (input, options = {}) => {
               let imported = null;
               if (report && records.length) {
                 try {
-                  imported = await importUsageRecords(records, { directory, logPath: config.usageLog || '' });
+                  imported = await importUsageRecords(records, {
+                    directory,
+                    logPath: config.usageLog || '',
+                    refresh: true,
+                  });
                 } catch (err) {
                   imported = { error: err?.message || String(err) };
                 }
@@ -2094,18 +2196,18 @@ export const QoderUsagePlugin = async (input, options = {}) => {
 
           let rows = fetched.rows || [];
           // inputFile 也要遵守 days：离线 JSON 里可能装了几十天，不能原样全算
+          const requestedStart = days > 0 ? fetched.windowStart || windowStartOf(days) : 0;
           if (args.inputFile && days > 0) {
-            const cutoff = Date.now() - days * 864e5;
             rows = rows.filter((r) => {
               const t = toMs(r.time);
-              return t ? t >= cutoff : true;
+              return t ? t >= requestedStart : true;
             });
           }
           if (!rows.length) throw new Error(`最近 ${days} 天没有可统计的记录`);
 
           const times = rows.map((r) => toMs(r.time)).filter(Boolean);
-          const windowStart = times.length ? Math.min(...times) : Date.now() - days * 864e5;
-          const windowEnd = times.length ? Math.max(...times) : Date.now();
+          const windowStart = requestedStart || (times.length ? Math.min(...times) : Date.now() - days * 864e5);
+          const windowEnd = Date.now();
 
           const local = includeLocal
             ? scanAllLocalUsage(config, windowStart, windowEnd, ctx.abort, {
@@ -2132,7 +2234,7 @@ export const QoderUsagePlugin = async (input, options = {}) => {
             hitRate: config.defaultHitRate,
           });
           const apiFlashPaid = rows.reduce((s, r) => {
-            const f = apiFactorOf(r.model_category, toMs(r.time));
+            const f = apiFactorOf(r.model_category, toMs(r.time), r.discount_factor);
             const paid = paidCreditsOf(r);
             return s + (f && f > 0 ? paid / f : paid);
           }, 0);
@@ -2252,7 +2354,11 @@ export const QoderUsagePlugin = async (input, options = {}) => {
                   .filter(Boolean);
             if (records.length) {
               try {
-                imported = await importUsageRecords(records, { directory, logPath: config.usageLog || '' });
+                imported = await importUsageRecords(records, {
+                  directory,
+                  logPath: config.usageLog || '',
+                  refresh: true,
+                });
               } catch (err) {
                 imported = { error: err?.message || String(err) };
               }
@@ -2268,6 +2374,12 @@ export const QoderUsagePlugin = async (input, options = {}) => {
             file: fetched.file || null,
             elapsedMs: fetched.elapsedMs,
             days,
+            window: {
+              days,
+              start: timeText(windowStart),
+              end: timeText(windowEnd),
+              label: days === 1 ? '今天' : `最近 ${days} 个自然日`,
+            },
             basis,
             overview: stats.overview,
             fees: stats.fees,
@@ -2499,6 +2611,7 @@ export const QoderUsagePlugin = async (input, options = {}) => {
               imported = await importUsageRecords(web.records, {
                 directory,
                 logPath: config.usageLog || '',
+                refresh: true,
               });
             } catch (err) {
               imported = { error: err?.message || String(err) };
@@ -2557,7 +2670,7 @@ export const QoderUsagePlugin = async (input, options = {}) => {
             lines.push(
               imported.error
                 ? `> 写入 usage.jsonl 失败：${imported.error}`
-                : `> 已写入 usage.jsonl ${imported.imported} 条（跳过 ${imported.skipped} 条已导入的）`,
+                : `> 已写入 usage.jsonl ${imported.imported} 条，修正 ${imported.updated || 0} 条（跳过 ${imported.skipped} 条未变化/已导入的）`,
             );
           }
           return lines.join('\n');

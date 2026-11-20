@@ -132,10 +132,12 @@ async function run() {
     const result = await _qoderUsage.importUsageRecords(records, {
       directory: process.cwd(),
       logPath: config.usageLog || '',
+      refresh: true,
     });
-    if (result.imported || result.migrated) {
+    if (result.imported || result.updated || result.migrated) {
       const bits = [];
       if (result.imported) bits.push(`added ${result.imported} Qoder usage records from ${via}`);
+      if (result.updated) bits.push(`corrected ${result.updated} Qoder usage records`);
       if (result.migrated) bits.push(`made ${result.migrated} older reported records local`);
       console.log(`magpie-qoder-usage: ${bits.join('; ')} (${result.log})`);
     }

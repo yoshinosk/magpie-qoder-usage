@@ -222,6 +222,7 @@ async function runService({ port, directory, api = {} } = {}) {
           signIn.imported = await api.importUsageRecords(records, {
             directory: directory || '',
             logPath: api.config?.usageLog || '',
+            refresh: true,
           });
         }
         signIn.ok = true;
