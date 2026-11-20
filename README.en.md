@@ -39,7 +39,9 @@ Usage → Overview / Requests / Sessions
 The plugin **registers no provider, performs no login, and adds no page**. It only:
 
 1. reads Magpie's `plugin-auth.json` and reuses the login stored by the existing Qoder plugin to query credits history or quota;
-2. appends Qoder's local per-request usage to Magpie's `usage.jsonl`.
+2. appends Qoder usage to Magpie's `usage.jsonl` — local per-request rows first, web credits history only when local usage is unavailable.
+
+**Only one source is imported per run.** Local sessions are per-request and take priority; the web history is a per-operation summary used when Qoder 1.1.86+ no longer writes `message.usage`. Web rows are additionally checked against the ledger by `session + timestamp + model`, so a call already recorded by the gateway is never appended twice.
 
 > Usage → Context only reads request bodies that pass through the Magpie gateway. Calls made directly by the Qoder client never reach the gateway, so their tokens can be counted in Overview / Requests / Sessions but their context composition cannot be reconstructed. To see Qoder calls in Context, route them through Magpie's Qoder provider.
 
@@ -419,7 +421,7 @@ Records carry no `source`, so Magpie treats them as local calls:
 | `cost` | The API's charged `cost` for web rows, otherwise `credits × $0.009523` |
 | `session` | Qoder's own `sessionId` for local rows; web rows use the API's `session_id`, or `qoder-api-<cli\|ide>-<date>` when it is missing |
 
-Local data is per-request, the web history is per-operation, and their `session` values follow the source. The hook imports whatever source is available for that cycle and never both at once — the web history already covers the calls the local scan would see request by request.
+Local data is per-request, the web history is per-operation. The hook prefers local rows; only when no local usage is available does it fall back to the web history. Web rows are matched against the ledger by `session + t + model` and skipped when that call already exists.
 
 ### Deduplication and migration
 
@@ -465,7 +467,7 @@ That tab only shows request bodies that passed through the Magpie gateway. Direc
 
 **Q: Will records be double counted?**
 
-Not by default: records are deduplicated by `rid` before writing. Only routing through Magpie's Qoder provider can produce two sets of records — see the previous section.
+Not by default: records are deduplicated by `rid` before writing, and web rows are also matched by `session + t + model` against existing ledger rows. Older versions may have already written both sources once; that needs a one-time manual cleanup, after which no duplicate is appended.
 
 **Q: Does it support both Qoder international and China editions?**
 

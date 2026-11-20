@@ -3,11 +3,11 @@
 // it beside the gateway's calls. It adds no page and no panel.
 //
 // Two sources, in this order:
-//   1. the web credits history (needs a Cookie saved by the `login` tool) —
-//      the only source that still exists for Qoder 1.1.86+, whose session
-//      jsonl no longer records message.usage at all;
-//   2. the local session files under ~/.qoder/projects and ~/.qoder-cn/projects,
-//      for whatever older sessions still carry usage.
+//   1. the local session files under ~/.qoder/projects and ~/.qoder-cn/projects,
+//      one row per request; this is the most precise source and also carries
+//      the real session id;
+//   2. the web credits history (needs a Cookie saved by the `login` tool), for
+//      Qoder 1.1.86+ sessions that no longer write message.usage.
 // Only one of them is imported per run. The web history is an operation-level
 // summary of the same calls the local scan sees request by request, so
 // importing both would count the same usage twice.
@@ -113,26 +113,30 @@ async function run() {
     const config = _qoderUsage.normalizeConfig(options);
     if (!config.autoImport || !config.reportToUsage || config.noLocal) return;
 
-    let records = await webRecords(config);
-    let via = records ? 'web' : 'local';
-    let scan = null;
-    if (!records) {
-      scan = _qoderUsage.scanAllLocalUsage(config, 0, Date.now(), null, {
-        hitRate: config.defaultHitRate,
-      });
-      records = scan.rows.length
-        ? _qoderUsage.localUsageRecords(scan.rows, {
-            hitRate: _qoderUsage.scanHitRate(scan, config),
-            modelFactors: config.modelFactors,
-            observed: scan.observed,
-          })
-        : [];
+    let via = 'local';
+    // Local rows are per request and carry the exact context ratio; use them
+    // first. Only when the current Qoder version has no local usage left do
+    // we fall back to the account-level web history.
+    const scan = _qoderUsage.scanAllLocalUsage(config, 0, Date.now(), null, {
+      hitRate: config.defaultHitRate,
+    });
+    let records = scan.rows.length
+      ? _qoderUsage.localUsageRecords(scan.rows, {
+          hitRate: _qoderUsage.scanHitRate(scan, config),
+          modelFactors: config.modelFactors,
+          observed: scan.observed,
+        })
+      : [];
+    if (!records.length) {
+      records = (await webRecords(config)) || [];
+      via = 'web';
     }
 
     const result = await _qoderUsage.importUsageRecords(records, {
       directory: process.cwd(),
       logPath: config.usageLog || '',
       refresh: true,
+      sourceKind: via,
     });
     if (result.imported || result.updated || result.migrated) {
       const bits = [];

@@ -1413,6 +1413,34 @@ function qoderAgentOf(record) {
   return record?.provider === 'qoder-cn' ? 'qoder-cn' : 'qoder';
 }
 
+// usageKeyOf identifies the same Qoder call seen from two sources: the local
+// scan (one row per request) and the web credits history (one row per agent
+// operation). Both carry Qoder's own session id and timestamp, so this key is
+// stable across a re-import; tokens and rid intentionally are not part of it.
+function usageKeyOf(record) {
+  return [record?.session || '', record?.model || '', record?.t || ''].join('|');
+}
+
+function scanLedgerKeys(logPath, prefix = USAGE_RID_PREFIX) {
+  const keys = new Set();
+  let raw;
+  try {
+    raw = fs.readFileSync(logPath, 'utf8');
+  } catch {
+    return keys;
+  }
+  for (const line of raw.split('\n')) {
+    if (!line.includes(`"rid":"${prefix}`)) continue;
+    try {
+      const rec = JSON.parse(line);
+      if (typeof rec?.rid === 'string' && rec.rid.startsWith(prefix)) keys.add(usageKeyOf(rec));
+    } catch {
+      // A line being written by magpie is skipped; the next run sees it whole.
+    }
+  }
+  return keys;
+}
+
 const QODER_SESSION_UUID = /^qoder-(?:cli|ide)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 
 // migrateQoderRows turns the rows older versions reported
@@ -1521,7 +1549,10 @@ function appendUsageRecords(logPath, records) {
   return records.length;
 }
 
-async function importUsageRecordsNow(records, { directory, logPath, stateFile, refresh = false } = {}) {
+async function importUsageRecordsNow(
+  records,
+  { directory, logPath, stateFile, refresh = false, sourceKind = 'local' } = {},
+) {
   const dir = directory || process.cwd();
   const log = logPath || usageLogPath(dir);
   const state = stateFile || importedStatePath(dir);
@@ -1549,17 +1580,25 @@ async function importUsageRecordsNow(records, { directory, logPath, stateFile, r
       // 读不到 mtime 时保持原行为，不阻塞导入
     }
   }
+  // 网页历史是操作级汇总，账本里已有同一 session/timestamp/model 的记录时
+  // 不再追加：那一条已经覆盖了这次调用，重复写会把用量算两遍。
+  const existingKeys = sourceKind === 'web' ? scanLedgerKeys(log) : null;
   const pending = [];
   const refreshable = [];
   for (const rec of records) {
     if (!rec || typeof rec.rid !== 'string' || !rec.rid.startsWith(USAGE_RID_PREFIX)) continue;
+    if (existingKeys?.has(usageKeyOf(rec))) {
+      if (seen.has(rec.rid) && refresh) refreshable.push(rec);
+      continue;
+    }
     if (seen.has(rec.rid)) {
       // 同一 rid 已经写过：统计口径修正后不能当作「已导入」直接跳过，
-      // 否则页面永远停留在旧的 600M。记下来，稍后原地重写。
+      // 否则页面永远停留在旧口径。记下来，稍后原地重写。
       if (refresh) refreshable.push(rec);
       continue;
     }
     seen.add(rec.rid);
+    existingKeys?.add(usageKeyOf(rec));
     pending.push(rec);
   }
   const imported = appendUsageRecords(log, pending);
@@ -2106,6 +2145,7 @@ export const QoderUsagePlugin = async (input, options = {}) => {
                     directory,
                     logPath: config.usageLog || '',
                     refresh: true,
+                    sourceKind: 'local',
                   });
                 } catch (err) {
                   imported = { error: err?.message || String(err) };
@@ -2332,6 +2372,7 @@ export const QoderUsagePlugin = async (input, options = {}) => {
                   directory,
                   logPath: config.usageLog || '',
                   refresh: true,
+                  sourceKind: localStats ? 'local' : 'web',
                 });
               } catch (err) {
                 imported = { error: err?.message || String(err) };
@@ -2586,6 +2627,7 @@ export const QoderUsagePlugin = async (input, options = {}) => {
                 directory,
                 logPath: config.usageLog || '',
                 refresh: true,
+                sourceKind: 'web',
               });
             } catch (err) {
               imported = { error: err?.message || String(err) };

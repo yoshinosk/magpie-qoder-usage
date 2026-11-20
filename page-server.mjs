@@ -223,6 +223,7 @@ async function runService({ port, directory, api = {} } = {}) {
             directory: directory || '',
             logPath: api.config?.usageLog || '',
             refresh: true,
+            sourceKind: 'web',
           });
         }
         signIn.ok = true;
