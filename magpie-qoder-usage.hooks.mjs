@@ -88,22 +88,35 @@ let lastWebError = '';
 // Cookie or the request fails. A failure here is not fatal: the local scan
 // below still covers older sessions.
 async function webRecords(config) {
-  if (!_qoderUsage.tryResolveCookie(config)) return null;
-  try {
-    // 接口的 date_range 不生效，只能靠客户端按时间过滤；把 page_size 提到 1000
-    // （接口接受）后一次只要 2 个请求，5 分钟一轮也不心疼。
-    const web = await _qoderUsage.webHistoryRecords({ ...config, pageSize: 1000 }, { days: WEB_DAYS });
-    lastWebError = '';
-    return web?.records?.length ? web.records : null;
-  } catch (err) {
-    const message = err?.message || String(err);
+  // 两个站点（国际 / 国内）都试：网页 Cookie 只在自己那个站点上有效，
+  // 只读首选站点会把另一个账号的历史整个漏掉。
+  let lastErr = null;
+  for (const site of _qoderUsage.qoderAccountSites(config, process.cwd())) {
+    if (!_qoderUsage.tryResolveCookie({ ...config, base: site.base })) continue;
+    try {
+      // 接口的 date_range 不生效，只能靠客户端按时间过滤；把 page_size 提到 1000
+      // （接口接受）后一次只要 2 个请求，5 分钟一轮也不心疼。
+      const web = await _qoderUsage.webHistoryRecords(
+        { ...config, base: site.base, pageSize: 1000 },
+        { days: WEB_DAYS, agent: site.agent, provider: site.agent },
+      );
+      if (web?.records?.length) {
+        lastWebError = '';
+        return web.records;
+      }
+    } catch (err) {
+      lastErr = lastErr || err;
+    }
+  }
+  if (lastErr) {
+    const message = lastErr?.message || String(lastErr);
     // An expired Cookie would otherwise print the same line every cycle.
     if (message !== lastWebError) {
       lastWebError = message;
       console.error(`magpie-qoder-usage: web history unavailable, using local scan: ${message}`);
     }
-    return null;
   }
+  return null;
 }
 
 async function run() {
@@ -138,10 +151,11 @@ async function run() {
       refresh: true,
       sourceKind: via,
     });
-    if (result.imported || result.updated || result.migrated) {
+    if (result.imported || result.updated || result.relabeled || result.migrated) {
       const bits = [];
       if (result.imported) bits.push(`added ${result.imported} Qoder usage records from ${via}`);
       if (result.updated) bits.push(`corrected ${result.updated} Qoder usage records`);
+      if (result.relabeled) bits.push(`relabelled ${result.relabeled} older Qoder model names`);
       if (result.migrated) bits.push(`made ${result.migrated} older reported records local`);
       console.log(`magpie-qoder-usage: ${bits.join('; ')} (${result.log})`);
     }

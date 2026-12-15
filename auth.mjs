@@ -13,40 +13,64 @@ import os from 'node:os';
 const UA = 'magpie-qoder-usage';
 
 export function readStoredAuth(directory) {
+  return readStoredAuths(directory)[0] || null;
+}
+
+// readStoredAuths lists every Qoder account in plugin-auth.json. Both builds
+// keep their own entry ("qoder" and "qoder-cn"), and a user may be signed in to
+// both — picking only the first one hid the China account entirely.
+export function readStoredAuths(directory) {
   const file = path.join(directory || os.homedir(), 'plugin-auth.json');
   let data;
   try {
     data = JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch {
-    return null;
+    return [];
   }
-  const keys = Object.keys(data);
-  const key =
-    keys.find((k) => k === 'qoder') ||
-    keys.find((k) => k.startsWith('qoder#')) ||
-    keys.find((k) => k === 'qoder-cn') ||
-    keys.find((k) => k.startsWith('qoder-cn#'));
-  if (!key) return null;
-  return { key, auth: data[key], file };
+  const out = [];
+  for (const key of Object.keys(data)) {
+    const isQoder = key === 'qoder' || key.startsWith('qoder#');
+    const isCn = key === 'qoder-cn' || key.startsWith('qoder-cn#');
+    if (!isQoder && !isCn) continue;
+    out.push({ key, auth: data[key], file, site: isCn ? 'cn' : 'intl' });
+  }
+  // qoder first, then qoder-cn: the order the entries were always read in.
+  return out.sort((a, b) => (a.site === b.site ? a.key.localeCompare(b.key) : a.site === 'intl' ? -1 : 1));
 }
 
-export function resolveQoderAuth(directory) {
-  const stored = readStoredAuth(directory);
-  if (!stored) return { key: '', auth: null, tokens: [], apiBase: 'https://qoder.com', openapi: 'https://openapi.qoder.sh' };
+function authOf(stored) {
   const auth = stored.auth || {};
   const tokens = [];
   if (auth.type === 'api' && auth.key) tokens.push(auth.key);
   if (auth.deviceToken) tokens.push(auth.deviceToken);
   if (auth.access) tokens.push(auth.access);
   if (auth.key) tokens.push(auth.key);
-  const cn = String(stored.key).startsWith('qoder-cn');
+  const cn = stored.site ? stored.site === 'cn' : String(stored.key).startsWith('qoder-cn');
   return {
     key: stored.key,
     auth,
     tokens: [...new Set(tokens.filter(Boolean))],
     apiBase: cn ? 'https://qoder.com.cn' : 'https://qoder.com',
     openapi: cn ? 'https://openapi.qoder.com.cn' : 'https://openapi.qoder.sh',
+    site: cn ? 'cn' : 'intl',
   };
+}
+
+// resolveQoderAuths returns every signed-in account, preferred one first.
+// `prefer` is 'cn' | 'intl' | 'auto'; `authKey` pins an explicit entry.
+export function resolveQoderAuths(directory, { prefer = 'auto', authKey = '' } = {}) {
+  const all = readStoredAuths(directory).map(authOf);
+  if (!all.length) return [];
+  const pinned = authKey ? all.filter((a) => a.key === authKey) : [];
+  if (pinned.length) return [...pinned, ...all.filter((a) => a.key !== authKey)];
+  const want = prefer === 'cn' || prefer === 'intl' ? prefer : all.some((a) => a.site === 'cn') ? 'cn' : 'intl';
+  return [...all.filter((a) => a.site === want), ...all.filter((a) => a.site !== want)];
+}
+
+export function resolveQoderAuth(directory, opts) {
+  const first = resolveQoderAuths(directory, opts)[0];
+  if (!first) return { key: '', auth: null, tokens: [], apiBase: 'https://qoder.com', openapi: 'https://openapi.qoder.sh' };
+  return first;
 }
 
 export function authApiHeaders(token, base = 'https://qoder.com') {
@@ -178,4 +202,4 @@ export function parseQoderUsage(env) {
   return out;
 }
 
-export const _qoderAuth = { readStoredAuth, resolveQoderAuth, authApiHeaders, fetchQoderUsage, parseQoderUsage };
+export const _qoderAuth = { readStoredAuth, readStoredAuths, resolveQoderAuth, resolveQoderAuths, authApiHeaders, fetchQoderUsage, parseQoderUsage };

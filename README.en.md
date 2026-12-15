@@ -111,7 +111,7 @@ Since Qoder 1.1.86, local session jsonl files no longer record `message.usage` (
 
 `magpie-qoder-usage_login`:
 
-1. launches Edge / Chrome with its own profile directory (`~/.qoder-usage/browser`) and opens `https://qoder.com/account/usage`;
+1. launches Edge / Chrome with its own profile directory (`~/.qoder-usage/browser`) and opens `https://qoder.com/account/usage` (a `qoder-cn` login, or a `base` pointing at the China site, opens `https://qoder.com.cn/account/usage`);
 2. you sign in normally in that window (the plugin never sees your password);
 3. it reads that session's cookies (including HttpOnly) over the DevTools protocol and saves them to `~/.qoder-usage/cookie.txt` (mode `0600`);
 4. it verifies the cookie against the real endpoint, backfills the last N days, and closes the window.
@@ -142,8 +142,9 @@ The plugin adds a page to Magpie's sidebar, **Qoder Usage** (`magpie.page`, loca
 | What | Meaning |
 |---|---|
 | status dot and one line | signed in · cookie works / **signed out — sign in again** / not signed in yet / cannot tell (network problem) |
-| Imported today, Last 7 days | rows with `agent=qoder` in `usage.jsonl`, cut at +08:00 days |
-| Qoder rows in the ledger | every Qoder row in this ledger, plus the latest one's time |
+| account line | the site being read (`qoder.com.cn` / `qoder.com`), which `plugin-auth.json` entry it uses, and how many accounts exist |
+| Imported today, Last 7 days | rows whose `agent` starts with `qoder` (`qoder` + `qoder-cn`) in `usage.jsonl`, cut at +08:00 days |
+| Qoder rows in the ledger | every row of both Qoder editions in this ledger, plus the latest one's time |
 | the sign-in button | while signed out or never signed in, runs the same flow as the `login` tool: open the browser → wait → verify → save the cookie → backfill the last 30 days |
 
 The status line follows the phases (opening the browser → waiting for you to sign in → verifying → backfilling). Closing the window stops it; retry after it times out.
@@ -284,7 +285,9 @@ magpie plugin options magpie-qoder-usage '{"autoImport": true, "intervalMinutes"
 |---|---|---|
 | `cookieFile` | none | **Optional** web cookie fallback for detailed token inference; not needed for quota |
 | `cookie` | none | Optional raw cookie string (not recommended — it leaks into logs easily) |
-| `base` | `https://qoder.com` | API base URL |
+| `base` | `https://qoder.com` | API base URL; `https://qoder.com.cn` pins the China site |
+| `site` | `auto` | `auto` / `cn` / `intl`: which site to read first. `auto` starts from the site of the saved web session, then the China one |
+| `authKey` | none | Pin one entry of `plugin-auth.json` (e.g. `qoder`, `qoder-cn`) |
 | `days` | `30` | Default window in days |
 | `pageSize` | `200` | Page size |
 | `maxPages` | `50` | Maximum pages to fetch |
@@ -311,6 +314,8 @@ magpie plugin options magpie-qoder-usage '{"autoImport": true, "intervalMinutes"
 ```
 
 > With the existing Qoder plugin signed in, `cookieFile` is unnecessary. Use it (or `inputFile`) only when detailed history is unreadable and you need token inference.
+>
+> **A web session belongs to one site**: `~/.qoder-usage/cookie.txt` holds a session from either `qoder.com` or `qoder.com.cn`. After signing in, the plugin records which one in `cookie-site.txt` and reads that site first next time. To cover the other edition you have to sign in there too (which overwrites `cookie.txt`).
 
 ## Credits ↔ token model
 
@@ -362,7 +367,7 @@ The plugin ships the official table and picks the multiplier **as of each reques
 | Model | Multiplier | Notes |
 |---|---:|---|
 | Qwen4-Max-Preview (formerly QoDuck) | `0.5×` → `0.1×` | the 20% promo `0.1×` from 11-11, still `0.1×` today; a different model from Qwen4-Max |
-| Qwen4-Max | `0.5×` → `0.1×` → `0.4×` | `0.1×` from 11-11; back to `0.4×` from 11-16 10:00 |
+| Qwen4-Max | `0.5×` → `0.1×` → `0.4×` | `0.1×` from 11-11; `0.4×` from 11-16 |
 | Qwen3.8-Max / DeepSeek-V4-Pro / Auto | `0.5×` | |
 | Qwen3.8-Flash / DeepSeek-Flash / GLM-5.3-Flash etc. | `0.1×` | Calibration baseline |
 | GLM-5.3 / Kimi-K2.8-Preview | `0.8×` | |
@@ -416,7 +421,7 @@ Records carry no `source`, so Magpie treats them as local calls:
 |---|---|
 | `agent` | `qoder` / `qoder-cn` |
 | `provider` | `qoder` / `qoder-cn` |
-| `model` | `qfmodel` → `Qwen3.8-Flash`, `qmodel_latest` → `Qwen4-Max-Preview`, `dfmodel` → `DeepSeek-Flash`, `smodel` → `Sonus`, etc. |
+| `model` | `qfmodel` → `Qwen3.8-Flash`, `dfmodel` → `DeepSeek-Flash`, `smodel` → `Sonus`, etc.; `qmodel_latest` is the "current default model" alias and resolves by request time: `Qwen4-Max-Preview` before 2026-11-16, `Qwen4-Max` after |
 | `in` / `cache_read` / `out` | Inferred from `credits` + `context_usage_ratio` (local) or a per-operation output prior (web), plus the model multiplier |
 | `cost` | The API's charged `cost` for web rows, otherwise `credits × $0.009523` |
 | `session` | Qoder's own `sessionId` for local rows; web rows use the API's `session_id`, or `qoder-api-<cli\|ide>-<date>` when it is missing |
@@ -472,6 +477,10 @@ Not by default: records are deduplicated by `rid` before writing, and web rows a
 **Q: Does it support both Qoder international and China editions?**
 
 Yes. Both `~/.qoder/projects` and `~/.qoder-cn/projects` are scanned by default, recorded as `agent` `qoder` and `qoder-cn` respectively.
+
+`plugin-auth.json` may hold both entries at once (both editions signed in). The plugin keeps **both** and tries each site: the one with a saved web session first, then the China site; `base` / `site` / `authKey` pin it. Rows take the `agent` / `provider` of the site that actually answered, so Qoder CN is never filed as the international build.
+
+> Known limit: the credits-history endpoint rejects the plugin's `dt-` / `jt-` tokens (always 401), so **detailed history needs a web session**; quota reads fine through opencode-qoder-auth.
 
 ## Privacy and security
 

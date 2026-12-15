@@ -21,7 +21,7 @@ import { readFile } from 'node:fs/promises';
 import { existsSync, openSync, readSync, closeSync, statSync } from 'node:fs';
 import { join, extname, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { captureWebCookie, readWebCookie, saveWebCookie, WEB_COOKIE_FILE } from './web-login.mjs';
+import { captureWebCookie, readWebCookie, readWebSite, saveWebCookie, siteOfUrl, WEB_COOKIE_FILE } from './web-login.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const UI_ROOT = join(here, 'ui');
@@ -95,14 +95,15 @@ function ingestLedger(file) {
     if (!usable) return;
     for (const line of usable.split('\n')) {
       // Most lines belong to other agents; skip them without parsing.
-      if (!line.trim() || !line.includes('"qoder"')) continue;
+      // Both Qoder builds count: "qoder" and "qoder-cn".
+      if (!line.trim() || !line.includes('"qoder')) continue;
       let row;
       try {
         row = JSON.parse(line);
       } catch {
         continue;
       }
-      if (row?.agent !== 'qoder') continue;
+      if (!String(row?.agent || '').startsWith('qoder')) continue;
       LEDGER.rows += 1;
       const t = Date.parse(row.t || '');
       const day = dayKey(t);
@@ -154,6 +155,10 @@ async function runService({ port, directory, api = {} } = {}) {
   let cookieState = { state: 'unknown', checkedAt: 0, detail: '' };
   let signIn = { running: false, phase: null, startedAt: 0, finishedAt: 0, ok: null, error: null, records: 0, imported: null };
 
+  // Which site the saved cookie came from; blank when it was never recorded.
+  const savedSite = () => readWebSite();
+  const siteFromPage = () => siteOfUrl(api.webUrl?.() || '') || savedSite();
+
   async function checkCookie() {
     const cookie = readWebCookie();
     if (!cookie) {
@@ -185,8 +190,12 @@ async function runService({ port, directory, api = {} } = {}) {
       ok: true,
       service: 'magpie-qoder-usage',
       version: VERSION,
-      cookie: { ...cookieState },
+      cookie: { ...cookieState, site: savedSite() },
       signIn: { ...signIn },
+      // Which sites the plugin will read, preferred first. The page shows this
+      // so "which account am I looking at" is never a guess.
+      sites: typeof api.sites === 'function' ? api.sites() : [],
+      webUrl: typeof api.webUrl === 'function' ? api.webUrl() : '',
       ledger: {
         today: LEDGER.byDay.get(dayKey(now)) || 0,
         week,
@@ -205,6 +214,8 @@ async function runService({ port, directory, api = {} } = {}) {
     (async () => {
       try {
         const captured = await captureWebCookie({
+          // The plugin hands over the account's own site (qoder.com or qoder.com.cn).
+          url: api.webUrl?.() || undefined,
           browser: 'auto',
           timeoutMs: SIGN_IN_TIMEOUT,
           verify: (cookie) => api.verifyCookie?.(cookie) ?? Promise.resolve(true),
@@ -212,7 +223,7 @@ async function runService({ port, directory, api = {} } = {}) {
             signIn.phase = phase;
           },
         });
-        saveWebCookie(captured.cookie);
+        saveWebCookie(captured.cookie, siteFromPage());
         cookieState = { state: 'ok', checkedAt: Date.now(), detail: '' };
         signIn.phase = 'backfilling';
         const web = await api.webHistoryRecords?.({ days: Number.isFinite(api.config?.days) ? api.config.days : 30 });

@@ -32,6 +32,11 @@ const words = {
     bannerTitle: "Qoder 网页登录已失效",
     bannerText: "需要重新登录后，用量才会继续导入 Magpie。",
     bannerMissing: "还没有登录 Qoder 网页，网页 credits 历史读不到。",
+    account: (host, agent, authKey, count) =>
+      `站点：${host}${agent === "qoder-cn" ? "（Qoder CN）" : agent === "qoder" ? "（国际版）" : ""} · ` +
+      `插件登录：${authKey ? `已授权（${authKey}）` : "未找到"}${count > 1 ? ` · 共 ${count} 个账号` : ""}`,
+    bannerAuthStill: (host) =>
+      `额度仍由 Qoder 插件正常读取，只有逐条 credits 明细需要网页会话：在 ${host} 登录一次即可继续导入。`,
     kToday: "今天导入",
     kWeek: "近 7 天",
     kRows: "账本里的 Qoder 记录",
@@ -42,7 +47,7 @@ const words = {
     footerNoFile: "Cookie 只保存在本机。",
     phase: {
       "browser-starting": "正在打开浏览器…",
-      "waiting-login": "等待你在浏览器里登录 qoder.com…",
+      "waiting-login": "等待你在浏览器里登录 Qoder 网页…",
       "cookie-found": "已拿到会话，正在验证…",
       verified: "登录成功",
       backfilling: "正在回填网页用量…",
@@ -67,6 +72,11 @@ const words = {
     bannerTitle: "Qoder's web sign-in has expired",
     bannerText: "Sign in again and usage keeps flowing into Magpie.",
     bannerMissing: "No Qoder web sign-in yet, so the web credits history cannot be read.",
+    account: (host, agent, authKey, count) =>
+      `Site: ${host}${agent === "qoder-cn" ? " (Qoder CN)" : agent === "qoder" ? " (international)" : ""} · ` +
+      `plugin login: ${authKey ? `authorized (${authKey})` : "not found"}${count > 1 ? ` · ${count} accounts` : ""}`,
+    bannerAuthStill: (host) =>
+      `Quota still comes from the Qoder plugin; only the per-operation credits history needs a web session: sign in once at ${host}.`,
     kToday: "Imported today",
     kWeek: "Last 7 days",
     kRows: "Qoder rows in the ledger",
@@ -77,7 +87,7 @@ const words = {
     footerNoFile: "The cookie stays on this machine.",
     phase: {
       "browser-starting": "Opening the browser…",
-      "waiting-login": "Waiting for you to sign in at qoder.com…",
+      "waiting-login": "Waiting for you to sign in on the Qoder web page…",
       "cookie-found": "Got a session, verifying it…",
       verified: "Signed in",
       backfilling: "Backfilling the web usage…",
@@ -128,6 +138,19 @@ function renderStatus(data) {
   const ledger = data?.ledger || {};
   const state = cookie.state;
 
+  const sites = Array.isArray(data?.sites) ? data.sites : [];
+  const primary = sites[0] || null;
+  const count = sites.length;
+  const signedIn = sites.some((s) => s.authKey);
+  const authKey = primary?.authKey || sites.find((s) => s.authKey)?.authKey || "";
+  let host = "";
+  try {
+    host = data?.webUrl ? new URL(data.webUrl).host : "";
+  } catch {
+    host = "";
+  }
+  setText("account", primary ? t.account(host || primary.base, primary.agent, authKey, count) : "");
+
   const dot = $("dot");
   dot.className = "dot";
   if (signIn.running) dot.classList.add("busy");
@@ -156,8 +179,11 @@ function renderStatus(data) {
     if (state === "invalid" || state === "missing") {
       banner.hidden = false;
       setText("bannerTitle", state === "missing" ? t.bannerMissing : t.bannerTitle);
+      // 插件登录还在时，别把「额度也读不到」说成结论：缺的只是网页会话。
+      setText("bannerText", signedIn && host ? t.bannerAuthStill(host) : t.bannerText);
     } else {
       banner.hidden = true;
+      setText("bannerText", t.bannerText);
     }
   }
 

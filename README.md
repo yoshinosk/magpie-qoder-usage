@@ -114,7 +114,7 @@ Qoder 1.1.86 起，本地会话 jsonl 不再写 `message.usage`，`token` 字段
 
 `magpie-qoder-usage_login` 会：
 
-1. 用专用浏览器配置（`~/.qoder-usage/browser`）启动 Edge / Chrome，打开 `https://qoder.com/account/usage`；
+1. 用专用浏览器配置（`~/.qoder-usage/browser`）启动 Edge / Chrome，打开 `https://qoder.com/account/usage`（`qoder-cn` 账号或 `base` 设为国内站时打开 `https://qoder.com.cn/account/usage`）；
 2. 你在窗口里正常登录（账号密码、扫码都行，插件不接触你的密码）；
 3. 登录后插件通过 DevTools 协议读取这次会话的 Cookie（含 HttpOnly），保存到 `~/.qoder-usage/cookie.txt`（权限 `0600`）；
 4. 拿这份 Cookie 真调一次接口验证，通过后回填最近 N 天的 credits 历史，并关掉登录窗口。
@@ -145,8 +145,9 @@ Qoder 1.1.86 起，本地会话 jsonl 不再写 `message.usage`，`token` 字段
 | 显示 | 含义 |
 |---|---|
 | 状态点 + 一句话 | 已登录 · Cookie 可用 / **登录已失效，需要重新登录** / 还没有登录过 / 无法确认（网络问题） |
-| 今天导入、近 7 天 | 账本 `usage.jsonl` 里 `agent=qoder` 的条数（按 +08:00 的日期切分） |
-| 账本里的 Qoder 记录 | 这个账本里 Qoder 的全部行数与最近一条的时间 |
+| 账号行 | 当前读的站点（`qoder.com.cn` / `qoder.com`）、`plugin-auth.json` 里对应哪条登录、共有几个账号 |
+| 今天导入、近 7 天 | 账本 `usage.jsonl` 里 `agent` 以 `qoder` 开头的条数（`qoder` + `qoder-cn`，按 +08:00 的日期切分） |
+| 账本里的 Qoder 记录 | 这个账本里 Qoder 两个版本的全部行数与最近一条的时间 |
 | 登录 / 重新登录按钮 | 失效或没登录时点它，走和 `login` 工具同一套流程：开浏览器 → 等待登录 → 验证 → 保存 Cookie → 回填最近 30 天 |
 
 点按钮后的进度会写在状态行里（正在打开浏览器 → 等待你在浏览器里登录 → 已拿到会话，正在验证 → 正在回填网页用量），登录窗口关掉就停下，超时后再点一次即可。
@@ -289,7 +290,9 @@ magpie plugin options magpie-qoder-usage '{"autoImport": true, "intervalMinutes"
 |---|---|---|
 | `cookieFile` | 无 | **可选**：详细 token 推断的回退网页 Cookie；额度查询不需要 |
 | `cookie` | 无 | 可选：直接传 Cookie 串（不推荐，容易进日志） |
-| `base` | `https://qoder.com` | 接口域名 |
+| `base` | `https://qoder.com` | 接口域名；设成 `https://qoder.com.cn` 时固定只读国内站 |
+| `site` | `auto` | `auto` / `cn` / `intl`：优先读哪个站点。`auto` 先按已保存的网页会话所属站点，其次国内站 |
+| `authKey` | 无 | 固定用 `plugin-auth.json` 里的哪一条登录（如 `qoder`、`qoder-cn`） |
 | `days` | `30` | 默认统计天数 |
 | `pageSize` | `200` | 分页大小 |
 | `maxPages` | `50` | 最多翻页数 |
@@ -316,6 +319,8 @@ magpie plugin options magpie-qoder-usage '{"autoImport": true, "intervalMinutes"
 ```
 
 > 现有 Qoder 插件登录后不需要 `cookieFile`。只有详细历史读不了、又必须做 token 推断时才需要它，或者改用 `inputFile`。
+>
+> **网页会话只属于一个站点**：`~/.qoder-usage/cookie.txt` 存的是某一个站点（`qoder.com` 或 `qoder.com.cn`）的会话，登录后插件会把所属站点记在 `cookie-site.txt`，下轮优先读那一站。想让另一个版本也走网页历史，需要在对应站点再登录一次（会覆盖 `cookie.txt`）。
 
 ## Token 与 credits 换算
 
@@ -366,8 +371,8 @@ Flash 等效 credits = credits ÷ factor
 
 | 模型 | 倍率 | 说明 |
 |---|---:|---|
-| Qwen4-Max-Preview（原 QoDuck） | `0.5×` → `0.1×` | 11-11 起限时 2 折 `0.1×`，目前仍是 `0.1×`；和 Qwen4-Max 是两个不同的模型 |
-| Qwen4-Max | `0.5×` → `0.1×` → `0.4×` | 11-11 起 `0.1×`；11-16 10:00 起调回 `0.4×` |
+| Qwen4-Max-Preview（原 QoDuck） | `0.5×` → `0.1×` | 11-11 起限时 2 折 `0.1×`；和 Qwen4-Max 是两个不同的模型 |
+| Qwen4-Max | `0.5×` → `0.1×` → `0.4×` | 11-11 起 `0.1×`；11-16 起 `0.4×` |
 | Qwen3.8-Max / DeepSeek-V4-Pro / Auto | `0.5×` | |
 | Qwen3.8-Flash / DeepSeek-Flash / GLM-5.3-Flash 等 | `0.1×` | 标定基准 |
 | GLM-5.3 / Kimi-K2.8-Preview | `0.8×` | | |
@@ -421,7 +426,7 @@ Sonus 的实测有个可交叉验证的样本：11-13 那个 Sonus 会话里，�
 |---|---|
 | `agent` | `qoder` / `qoder-cn` |
 | `provider` | `qoder` / `qoder-cn` |
-| `model` | `qfmodel` → `Qwen3.8-Flash`、`qmodel_latest` → `Qwen4-Max-Preview`、`dfmodel` → `DeepSeek-Flash`、`smodel` → `Sonus` 等 |
+| `model` | `qfmodel` → `Qwen3.8-Flash`、`dfmodel` → `DeepSeek-Flash`、`smodel` → `Sonus` 等；`qmodel_latest` 是「当前默认模型」的别名，按请求时间解析：2026-11-16 之前是 `Qwen4-Max-Preview`，之后是 `Qwen4-Max` |
 | `in` / `cache_read` / `out` | 由 `credits` + `context_usage_ratio`（本地）或按条数先验（网页）+ 模型倍率推断 |
 | `cost` | `credits × $0.009523` |
 | `session` | 本地行是 Qoder 自己的 `sessionId`；网页行用接口的 `session_id`，缺失时按 `qoder-api-<cli\|ide>-<日期>` 分组 |
@@ -478,6 +483,10 @@ Sonus 的实测有个可交叉验证的样本：11-13 那个 Sonus 会话里，�
 **Q：支持 Qoder 国际版和国内版吗？**
 
 支持。默认同时扫描 `~/.qoder/projects` 与 `~/.qoder-cn/projects`，`agent` 分别记为 `qoder` 和 `qoder-cn`。
+
+`plugin-auth.json` 里 `qoder` 和 `qoder-cn` 两个条目可以同时存在（两个版本都授权过），插件会**两条都保留**并逐个站点试：优先已保存网页会话的那一站，其次是国内站；`base` / `site` / `authKey` 可以固定。行的 `agent`、`provider` 跟着实际取数站点走，不会把国内版记成国际版。
+
+> 已知限制：credits 历史接口不认插件现有的 `dt-` / `jt-` 令牌（一律 401），所以**详细历史只能靠网页会话**；额度（quota）走 opencode-qoder-auth 的登录是通的。
 
 ## 隐私与安全
 

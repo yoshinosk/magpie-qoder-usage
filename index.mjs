@@ -25,8 +25,8 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { resolveQoderAuth, authApiHeaders, fetchQoderUsage, parseQoderUsage } from './auth.mjs';
-import { captureWebCookie, clearWebCookie, WEB_COOKIE_FILE } from './web-login.mjs';
+import { resolveQoderAuth, resolveQoderAuths, authApiHeaders, fetchQoderUsage, parseQoderUsage } from './auth.mjs';
+import { captureWebCookie, clearWebCookie, readWebSite, WEB_COOKIE_FILE } from './web-login.mjs';
 import { startPageService } from './page-server.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -105,8 +105,11 @@ const MODEL_MULTIPLIER = {
 /**
  * 限时折扣 / 调价：按请求时间取当时的倍率（时间用 +08:00）。
  * Qwen4-Max-Preview 和 Qwen4-Max 是两个不同的模型：
- *   - Qwen4-Max-Preview（原匿名 QoDuck）：11-11 起限时 0.1×，目前仍是 0.1×；
- *   - Qwen4-Max：11-11 起 0.1×，11-16 10:00 起调回 0.4×。
+ *   - Qwen4-Max-Preview（原匿名 QoDuck）：11-11 起限时 0.1×，之后不再作为默认模型；
+ *   - Qwen4-Max：11-11 起 0.1×，11-16 起 0.4×。
+ * Qwen4-Max 的 0.4× 按 11-16 00:00 起算（本项目口径：从 11 月 16 号开始的
+ * 调用都算 Qwen4-Max、倍率 0.4；官方参考表把生效点写在 11-16 10:00，
+ * 两者只差 11-16 当天 00:00–09:59 这一段）。
  * 命中不到 schedule 时回落到 MODEL_MULTIPLIER。
  */
 const MULTIPLIER_SCHEDULE = {
@@ -117,7 +120,7 @@ const MULTIPLIER_SCHEDULE = {
   'Qwen4-Max': [
     { from: 0, multiplier: 0.5 },
     { from: Date.parse('2026-11-11T00:00:00+08:00'), multiplier: 0.1 },
-    { from: Date.parse('2026-11-16T10:00:00+08:00'), multiplier: 0.4 },
+    { from: Date.parse('2026-11-16T00:00:00+08:00'), multiplier: 0.4 },
   ],
   QoDuck: [
     { from: 0, multiplier: 0.5 },
@@ -135,6 +138,7 @@ const MODEL_LABEL = {
   qfmodel: 'Qwen3.8-Flash',
   qmodel_38max: 'Qwen3.8-Max',
   qmodel_preview: 'Qwen3.8-Max',
+  // qmodel_latest 是「当前默认模型」的别名，背后换过型号，见 MODEL_LABEL_SCHEDULE
   qmodel_latest: 'Qwen4-Max-Preview',
   qmodel_latest_preview: 'Qwen4-Max-Preview',
   qmodel_4max: 'Qwen4-Max',
@@ -144,6 +148,19 @@ const MODEL_LABEL = {
   gfmodel: 'GLM-5.3-Flash',
   gmodel: 'GLM-5.3',
   smodel: 'Sonus',
+};
+
+/**
+ * 模型别名也会随时间变。Qoder 客户端从 11 月中旬起把请求的 model 写成
+ * `qmodel_latest`（不再写具体型号），它背后的默认模型在 2026-11-16 从
+ * Qwen4-Max-Preview 换成了 Qwen4-Max。固定映射会把 11-16 之后的所有调用
+ * 都算成 Preview（倍率 0.1×），所以别名要按请求时间解析。
+ */
+const MODEL_LABEL_SCHEDULE = {
+  qmodel_latest: [
+    { from: 0, label: 'Qwen4-Max-Preview' },
+    { from: Date.parse('2026-11-16T00:00:00+08:00'), label: 'Qwen4-Max' },
+  ],
 };
 
 /* ============================ 2. 通用工具 ============================ */
@@ -304,14 +321,14 @@ function resolveCookie(config) {
 
 /* ============================ 4. 取数 ============================ */
 
-function apiHeaders(cookie) {
+function apiHeaders(cookie, base = 'https://qoder.com') {
   return {
     Cookie: cookie,
     'User-Agent':
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36',
     Accept: 'application/json, text/plain, */*',
     'Accept-Language': 'zh-CN,zh;q=0.9',
-    Referer: 'https://qoder.com/account/usage',
+    Referer: `${base}/account/usage`,
     'x-requested-with': 'XMLHttpRequest',
   };
 }
@@ -405,66 +422,121 @@ async function fetchHistories(config, headers, days, signal) {
   };
 }
 
+// qoderAccountSites lists the web sites to try, preferred first. Both builds
+// keep their own login in plugin-auth.json (qoder / qoder-cn) and a user may
+// hold both, so the plugin must not stop at the first one: a qoder-cn account
+// can only read qoder.com.cn, and filing its rows under the international
+// agent is exactly how Qoder CN went missing.
+//
+// Precedence: an explicit `base` option (anything but the default) → the
+// `authKey` option → the `site` option ('cn' / 'intl') → whichever build is
+// signed in, China first. With no login at all, the option's own base is the
+// only candidate.
+function qoderAccountSites(config = {}, directory = '') {
+  const explicitBase = config.base && config.base !== 'https://qoder.com' ? config.base : '';
+  // 'auto' starts from the build whose web session is saved (a qoder.com.cn
+  // cookie reads nothing on qoder.com), then China. An explicit `site` wins.
+  const configured = config.site === 'cn' || config.site === 'intl' ? config.site : '';
+  const accounts = resolveQoderAuths(directory, {
+    prefer: configured || readWebSite() || 'auto',
+    authKey: config.authKey,
+  });
+  // An explicit base pins one site: offering the other account under the same
+  // base would file its rows under the wrong agent.
+  const picked = explicitBase ? accounts.slice(0, 1) : accounts;
+  const out = picked.map((a) => {
+    const base = explicitBase || a.apiBase;
+    return {
+      key: a.key,
+      auth: a.auth,
+      tokens: a.tokens,
+      base,
+      openapi: a.openapi,
+      agent: /qoder\.com\.cn/i.test(base) ? 'qoder-cn' : 'qoder',
+    };
+  });
+  if (!out.length) {
+    const base = explicitBase || config.base || 'https://qoder.com';
+    const cn = /qoder\.com\.cn/i.test(base);
+    out.push({
+      key: '',
+      auth: null,
+      tokens: [],
+      base,
+      openapi: cn ? 'https://openapi.qoder.com.cn' : 'https://openapi.qoder.sh',
+      agent: cn ? 'qoder-cn' : 'qoder',
+    });
+  }
+  return out;
+}
+
+function qoderSiteOf(config = {}, directory = '') {
+  return qoderAccountSites(config, directory)[0];
+}
+
 async function fetchForTool(config, directory, days, signal) {
-  const existing = resolveQoderAuth(directory);
-  const agent = String(existing.key || '').startsWith('qoder-cn') ? 'qoder-cn' : 'qoder';
-  const provider = agent;
-  if (existing.tokens.length) {
-    let lastErr = null;
+  const sites = qoderAccountSites(config, directory);
+  let lastErr = null;
+  let sawToken401 = false;
+  for (const site of sites) {
     // 现有 Qoder 插件的 deviceToken / access 先试 credits 历史
-    for (const token of existing.tokens) {
+    for (const token of site.tokens) {
       try {
         const data = await fetchHistories(
-          { ...config, base: existing.apiBase },
-          authApiHeaders(token, existing.apiBase),
+          { ...config, base: site.base },
+          authApiHeaders(token, site.base),
           days,
           signal,
         );
-        return { ...data, agent, provider, authKey: existing.key };
+        return { ...data, agent: site.agent, provider: site.agent, authKey: site.key };
+      } catch (err) {
+        lastErr = err;
+        if (err?.status === 401 || err?.status === 403) sawToken401 = true;
+      }
+    }
+    // 历史接口不接受现有登录时，再试该站点的网页 Cookie。
+    // cookie 属于哪个站点，就用哪个 base——否则同一份会话读另一方会 401。
+    try {
+      const cookieConfig = { ...config, base: site.base };
+      const cookie = tryResolveCookie(cookieConfig);
+      if (!cookie) throw new Error(`没有 ${site.base} 的网页 Cookie`);
+      const data = await fetchHistories(cookieConfig, apiHeaders(cookie, site.base), days, signal);
+      return { ...data, agent: site.agent, provider: site.agent, authKey: site.key, viaWeb: true };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  // 最后退到额度接口：哪个账号能读就用哪个
+  for (const site of sites) {
+    for (const token of site.tokens) {
+      try {
+        const env = await fetchQoderUsage(token, site.openapi);
+        return {
+          quotaOnly: true,
+          quota: parseQoderUsage(env),
+          authKey: site.key,
+          elapsedMs: 0,
+          agent: site.agent,
+          provider: site.agent,
+        };
       } catch (err) {
         lastErr = err;
       }
     }
-    // 历史接口不接受现有登录时，再试可选的网页 Cookie。
-    // 注意 cookie 也可能属于 qoder-cn，base 要跟着现有登录走。
-    try {
-      const cookieConfig = agent === 'qoder-cn' ? { ...config, base: existing.apiBase } : config;
-      const data = await fetchHistories(cookieConfig, apiHeaders(resolveCookie(cookieConfig)), days, signal);
-      return { ...data, agent, provider, authKey: existing.key, viaWeb: true };
-    } catch {
-      // 最后退到现有登录能读的额度接口
-      for (const token of existing.tokens) {
-        try {
-          const env = await fetchQoderUsage(token, existing.openapi);
-          return { quotaOnly: true, quota: parseQoderUsage(env), authKey: existing.key, elapsedMs: 0, agent, provider };
-        } catch (err) {
-          lastErr = err;
-        }
-      }
-    }
-    throw new Error(
-      [
-        `已读取现有 Qoder 插件登录（${existing.key}），但它的 token 读不了 credits 历史。`,
-        '额度已由现有 Qoder 插件显示在「用量」页；本插件会把额度作为回退显示。',
-        '要看详细 token 推断，请使用 inputFile，或保留可选的 cookieFile。',
-        `原始错误：${lastErr?.message || 'unknown'}`,
-      ].join('\n'),
-    );
   }
-  try {
-    const data = await fetchHistories(config, apiHeaders(resolveCookie(config)), days, signal);
-    return { ...data, agent: 'qoder', provider: 'qoder', viaWeb: true };
-  } catch (err) {
-    throw new Error(
-      [
-        '没有找到现有 Qoder 插件的登录，也没有可用的 Cookie。',
-        '请先安装并登录 @magpie-community/opencode-qoder-auth；本插件会复用它保存的账号。',
-        '如果那个插件已经登录，确认本插件的 input.directory 指向 Magpie 配置目录（plugin-auth.json 所在处）。',
-        '要读 credits 历史，运行 magpie-qoder-usage_login 登录网页（会保存 ~/.qoder-usage/cookie.txt）。',
-        `原始错误：${err.message}`,
-      ].join('\n'),
-    );
-  }
+  const accounts = sites.filter((s) => s.tokens.length).map((s) => `${s.key} → ${s.base}`);
+  throw new Error(
+    [
+      accounts.length
+        ? `已读取现有 Qoder 插件登录（${accounts.join('，')}），但它的 token 读不了 credits 历史。`
+        : '没有找到现有 Qoder 插件的登录，也没有可用的 Cookie。',
+      '额度已由现有 Qoder 插件显示在「用量」页；本插件会把额度作为回退显示。',
+      sawToken401
+        ? '详细历史（逐条 credits / prompt / 输出）只认网页会话：在下面的站点用同一账号登录一次即可。'
+        : '要看详细 token 推断，请使用 inputFile，或保留可选的 cookieFile。',
+      `原始错误：${lastErr?.message || 'unknown'}`,
+    ].join('\n'),
+  );
 }
 
 /** 探测可用 Cookie：完全没有时返回 null，不抛错（hook 每轮都要跑，不能因为没登录就报错）。 */
@@ -482,7 +554,7 @@ function tryResolveCookie(config) {
  */
 async function verifyWebCookie(config, cookie, { signal } = {}) {
   try {
-    const probe = await fetchHistories({ ...config, maxPages: 1, pageSize: 1 }, apiHeaders(cookie), 0, signal);
+    const probe = await fetchHistories({ ...config, maxPages: 1, pageSize: 1 }, apiHeaders(cookie, config.base), 0, signal);
     return Array.isArray(probe.rows);
   } catch {
     return false;
@@ -503,7 +575,7 @@ async function webHistoryRecords(
   const cookie = tryResolveCookie(config);
   if (!cookie) return { rows: [], records: [], stats: null, source: 'web', reason: 'no-cookie' };
 
-  const fetched = await fetchHistories(config, apiHeaders(cookie), days, signal);
+  const fetched = await fetchHistories(config, apiHeaders(cookie, config.base), days, signal);
   const rows = fetched.rows || [];
   if (!rows.length) return { rows: [], records: [], stats: null, source: 'web', fetched };
 
@@ -632,8 +704,9 @@ function scanLocalUsage(dir, windowStart, windowEnd, signal, { hitRate = DEFAULT
         outputChars,
       });
 
-      if (!result.byModel.has(model)) result.byModel.set(model, { count: 0, prompt: 0, credits: 0 });
-      const m = result.byModel.get(model);
+      const label = modelLabel(rawModel, ts) || model;
+      if (!result.byModel.has(label)) result.byModel.set(label, { count: 0, prompt: 0, credits: 0 });
+      const m = result.byModel.get(label);
       m.count += 1;
       m.prompt += prompt;
       m.credits += credits;
@@ -837,6 +910,47 @@ function findModelKey(map, name) {
 }
 
 /**
+ * 把本地会话里的 model key 解析成当时的官方显示名。
+ * 别名（如 qmodel_latest）背后换过型号，必须带请求时间；其余走静态表。
+ */
+function modelLabel(model, ts = 0) {
+  const raw = String(model ?? '').trim();
+  if (!raw) return '';
+  const scheduleKey = findModelKey(MODEL_LABEL_SCHEDULE, raw);
+  if (scheduleKey) {
+    const points = MODEL_LABEL_SCHEDULE[scheduleKey];
+    let label = points[0].label;
+    for (const p of points) if (ts >= p.from) label = p.label;
+    return label;
+  }
+  return MODEL_LABEL[raw] || raw;
+}
+
+// 旧版本写进账本的网页历史行：rid 由网页字段算出，本地扫描永远对不上，
+// 因此 refresh 没法整行重算。这里只把过期的模型标签改对，token 与 cost
+// 保持原样（cost 来自账号真实 credits，与标签无关）。
+// 账本里存的是显示名，不是别名，所以先反查：某个别名在该时间点曾显示为
+// 这个名字、而同一别名现在已改叫别的名字，就说明标签过期了。
+function relabelLegacyQoderRow(row) {
+  if (!row || typeof row !== 'object') return false;
+  if (!String(row.agent ?? '').startsWith('qoder')) return false;
+  const label = String(row.model ?? '');
+  if (!label) return false;
+  const t = toMs(row.t);
+  if (!t) return false;
+  for (const alias of Object.keys(MODEL_LABEL_SCHEDULE)) {
+    const points = MODEL_LABEL_SCHEDULE[alias];
+    if (!points.some((p) => p.label === label)) continue;
+    const now = modelLabel(alias, t);
+    if (now && now !== label) {
+      row.model = now;
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * 官方「Credits 用量参考系数」（相对 1× 基准）。
  * 支持按请求时间取当时的倍率，这样限时折扣/调价能被正确还原。
  * 返回 null 表示这个模型没有已知倍率。
@@ -847,7 +961,7 @@ function findModelKey(map, name) {
  * 所以这个倍率主要用于展示和兜底，能用本地数据时优先用实测折算。
  */
 function modelMultiplier(model, ts = 0) {
-  const name = MODEL_LABEL[model] || model;
+  const name = modelLabel(model, ts);
 
   const scheduleKey = findModelKey(MULTIPLIER_SCHEDULE, name);
   if (scheduleKey) {
@@ -864,7 +978,7 @@ function modelMultiplier(model, ts = 0) {
 
 /** 倍率分段的 key：同一模型调价前后要分开统计。 */
 function multiplierKey(model, ts = 0) {
-  const label = MODEL_LABEL[model] || model;
+  const label = modelLabel(model, ts);
   const multiplier = modelMultiplier(model, ts);
   return `${label}|${multiplier == null ? '?' : round(multiplier, 3)}`;
 }
@@ -884,7 +998,7 @@ function makeFactorResolver({ modelFactors = {}, observed = null } = {}) {
   const flashRate = observed?.flashRate > 0 ? observed.flashRate : null;
 
   return function factorOf(model, ts = 0) {
-    const label = MODEL_LABEL[model] || model;
+    const label = modelLabel(model, ts);
 
     const overrideKey = findModelKey(modelFactors, label) || findModelKey(modelFactors, model);
     if (overrideKey) return Number(modelFactors[overrideKey]) || 1;
@@ -1029,7 +1143,7 @@ function multiplierNotes(rows, modelFactors = {}, observed = null) {
   for (const row of rows) {
     const raw = row.model_category || row.model;
     if (!raw) continue;
-    const label = MODEL_LABEL[raw] || raw;
+    const label = modelLabel(raw, row._ts || toMs(row.time) || 0);
     if (!byModel.has(label)) byModel.set(label, { raw, points: [], override: null });
     const entry = byModel.get(label);
     if (row._multiplier != null) entry.points.push({ ts: row._ts || 0, multiplier: row._multiplier });
@@ -1075,7 +1189,7 @@ function multiplierNotes(rows, modelFactors = {}, observed = null) {
   }
 
   // 只有数据里真的出现 Qwen4 时，才提示调价时间线；两个模型各说各的
-  const hasQwen4 = [...byModel.values()].some((entry) => findModelKey(MULTIPLIER_SCHEDULE, MODEL_LABEL[entry.raw] || entry.raw));
+  const hasQwen4 = [...byModel.values()].some((entry) => findModelKey(MULTIPLIER_SCHEDULE, modelLabel(entry.raw, 0)));
   if (hasQwen4) {
     for (const key of ['Qwen4-Max-Preview', 'Qwen4-Max']) {
       const points = MULTIPLIER_SCHEDULE[key] || [];
@@ -1603,7 +1717,10 @@ async function importUsageRecordsNow(
   }
   const imported = appendUsageRecords(log, pending);
   let updated = 0;
-  if (refresh && refreshable.length && fs.existsSync(log)) {
+  let relabeled = 0;
+  // 即使这一轮没有可重算的记录（例如账本里只有网页历史行），也要过一遍，
+  // 把过期的模型标签改对；relabelLegacyQoderRow 自己判断该不该改。
+  if (refresh && fs.existsSync(log)) {
     try {
       const text = fs.readFileSync(log, 'utf8');
       const lines = text.split('\n');
@@ -1617,7 +1734,15 @@ async function importUsageRecordsNow(
           continue;
         }
         const rec = byRid.get(old.rid);
-        if (!rec) continue;
+        if (!rec) {
+          // 网页历史行（rid 由另一套字段算出，本地扫描永远对不上）没有可
+          // 重算的原始记录；它们只有模型标签过期了，就地把标签改对。
+          if (relabelLegacyQoderRow(old)) {
+            lines[i] = JSON.stringify(old);
+            relabeled += 1;
+          }
+          continue;
+        }
         const changed = ['t', 'model', 'in', 'out', 'cache_read', 'cost', 'session'].some(
           (key) => String(old[key] ?? '') !== String(rec[key] ?? ''),
         );
@@ -1625,7 +1750,7 @@ async function importUsageRecordsNow(
         lines[i] = JSON.stringify(rec);
         updated += 1;
       }
-      if (updated) {
+      if (updated || relabeled) {
         const tmp = `${log}.tmp-${process.pid}`;
         fs.writeFileSync(tmp, lines.join('\n'), { encoding: 'utf8', mode: 0o600 });
         fs.renameSync(tmp, log);
@@ -1646,6 +1771,7 @@ async function importUsageRecordsNow(
   return {
     imported,
     updated,
+    relabeled,
     skipped: records.length - imported - updated,
     log,
     migrated: migrated.migrated,
@@ -1733,7 +1859,7 @@ function localUsageRecords(
   for (const r of rows) {
     const t = toMs(r.ts);
     if (!t || !(r.prompt > 0) || !(r.credits >= 0)) continue;
-    const label = MODEL_LABEL[r.model] || r.model || 'Qoder';
+    const label = modelLabel(r.model, t) || 'Qoder';
     const factor = factorOf(r.model || label, t);
     // 未标定模型没有可靠单价，输出宁可不写，也不要用 Flash 的单价硬算
     const output =
@@ -1792,7 +1918,7 @@ function localRowsToApiRows(rows, price = DEFAULT_PRICE_PER_CREDIT) {
       credits: paid,
       original_credits: original,
       billable: r.billable,
-      model_category: MODEL_LABEL[r.model] || r.model || 'Qoder',
+      model_category: modelLabel(r.model, t) || 'Qoder',
       // billable=false 是计划内/免费模型，credits 只是参考值，不写入费用
       cost: r.billable === false ? 0 : paid * paidPrice,
       original_cost: original * originalPrice,
@@ -2015,6 +2141,10 @@ function normalizeConfig(options = {}) {
     autoImport: options.autoImport !== false,
     intervalMinutes: Math.max(1, Number(options.intervalMinutes) || 5),
     usageLog: options.usageLog || '',
+    // Which Qoder web site to read: 'auto' (both, China first), 'cn' or 'intl'.
+    site: options.site === 'cn' || options.site === 'intl' ? options.site : 'auto',
+    // Pin one entry of plugin-auth.json when several accounts are signed in.
+    authKey: options.authKey || '',
     // The page's local service (Plugins → Qoder Usage). 0 = the default port.
     port: Number(options.port) > 0 && Number(options.port) < 65536 ? Number(options.port) : 0,
   };
@@ -2027,13 +2157,42 @@ export const QoderUsagePlugin = async (input, options = {}) => {
   // 插件页面（插件 → Qoder 用量）由这个宿主里的本地服务提供：它读 cookie 与
   // 账本，并替页面完成重新登录。端口被别的程序占掉只影响页面，不能因此让
   // 工具和钩子加载失败，所以这里只记日志、不抛出。
+  // The page signs in and backfills through the same sites the tool reads:
+  // whichever build is signed in, China first. A cookie only verifies on the
+  // site it came from, so every candidate gets tried before giving up.
+  const pageSites = () => qoderAccountSites(config, directory);
+
   startPageService({
     port: config.port || undefined,
     directory,
     api: {
       config,
-      verifyCookie: (cookie) => verifyWebCookie(config, cookie),
-      webHistoryRecords: (opts) => webHistoryRecords(config, opts),
+      webUrl: () => `${pageSites()[0].base}/account/usage`,
+      sites: () =>
+        pageSites().map((s) => ({
+          base: s.base,
+          agent: s.agent,
+          authKey: s.key,
+          hasTokens: s.tokens.length > 0,
+        })),
+      verifyCookie: async (cookie) => {
+        for (const s of pageSites()) {
+          if (await verifyWebCookie({ ...config, base: s.base }, cookie)) return true;
+        }
+        return false;
+      },
+      webHistoryRecords: async (opts = {}) => {
+        let last = null;
+        for (const s of pageSites()) {
+          const web = await webHistoryRecords(
+            { ...config, base: s.base },
+            { ...opts, agent: s.agent, provider: s.agent },
+          );
+          if (web.records?.length) return { ...web, site: { base: s.base, agent: s.agent, authKey: s.key } };
+          last = web;
+        }
+        return last || { rows: [], records: [], stats: null, source: 'web', reason: 'no-cookie' };
+      },
       importUsageRecords,
     },
   }).catch((err) => {
@@ -2567,7 +2726,7 @@ export const QoderUsagePlugin = async (input, options = {}) => {
 
       login: {
         description:
-          '登录 Qoder 网页。会打开一个独立的浏览器窗口，你在里面登录 qoder.com；登录成功后本插件保存网页会话 Cookie（~/.qoder-usage/cookie.txt），并用网页 credits 历史回填最近 N 天的用量。Qoder 1.1.86 起本地会话不再写 usage，这类用量只能靠网页 credits 记录推算。',
+          '登录 Qoder 网页。会打开一个独立的浏览器窗口，你在里面登录 qoder.com（qoder-cn 账号打开 qoder.com.cn）；登录成功后本插件保存网页会话 Cookie（~/.qoder-usage/cookie.txt），并用网页 credits 历史回填最近 N 天的用量。Qoder 1.1.86 起本地会话不再写 usage，这类用量只能靠网页 credits 记录推算。',
         args: {
           type: 'object',
           properties: {
@@ -2596,11 +2755,23 @@ export const QoderUsagePlugin = async (input, options = {}) => {
           const report = args.report !== false && config.reportToUsage;
           if (args.clear === true) clearWebCookie();
 
-          // 用接口验一次：只有它认这个 Cookie，才算登录成功。
-          const verify = (cookie) => verifyWebCookie(config, cookie, { signal: ctx.abort });
+          // 网页接口跟着现有登录的站点走：qoder-cn 账号只能读 qoder.com.cn，
+          // 否则 Cookie 抓到了也验不过、回填还会被记到国际版名下。
+          const loginSites = qoderAccountSites(config, directory);
+          const site = loginSites[0];
+          const webConfig = { ...config, base: site.base };
+
+          // 用接口验一次：只有它认这个 Cookie，才算登录成功。已保存的会话可能
+          // 属于另一个站点，所以每个候选站点都试一遍，别把有效 Cookie 当过期。
+          const verify = async (cookie) => {
+            for (const s of loginSites) {
+              if (await verifyWebCookie({ ...config, base: s.base }, cookie, { signal: ctx.abort })) return true;
+            }
+            return false;
+          };
 
           const phases = [];
-          let cookie = args.clear === true ? null : tryResolveCookie(config);
+          let cookie = args.clear === true ? null : tryResolveCookie(webConfig);
           let reused = false;
           if (cookie) {
             reused = await verify(cookie);
@@ -2610,6 +2781,7 @@ export const QoderUsagePlugin = async (input, options = {}) => {
           let captured = null;
           if (!cookie) {
             captured = await captureWebCookie({
+              url: `${site.base}/account/usage`,
               browser: args.browser || 'auto',
               timeoutMs,
               verify,
@@ -2618,7 +2790,20 @@ export const QoderUsagePlugin = async (input, options = {}) => {
             cookie = captured.cookie;
           }
 
-          const web = await webHistoryRecords({ ...config, cookie }, { days, signal: ctx.abort });
+          // 会话属于哪个站点就用哪个站点取数：优先有记录的那个。
+          let web = null;
+          let usedSite = site;
+          for (const s of loginSites) {
+            const got = await webHistoryRecords(
+              { ...config, base: s.base, cookie },
+              { days, signal: ctx.abort, agent: s.agent, provider: s.agent },
+            );
+            if (!web || (got.records?.length || 0) > (web.records?.length || 0)) {
+              web = got;
+              usedSite = s;
+            }
+          }
+          if (!web) web = { rows: [], records: [], stats: null, fetched: null };
 
           let imported = null;
           if (report && web.records.length) {
@@ -2638,6 +2823,7 @@ export const QoderUsagePlugin = async (input, options = {}) => {
             loggedIn: true,
             cookieSource: reused ? 'stored' : 'new',
             cookieFile: WEB_COOKIE_FILE,
+            site: { base: usedSite.base, agent: usedSite.agent, authKey: usedSite.key },
             browser: captured?.browser || null,
             phases,
             days,
@@ -2660,6 +2846,7 @@ export const QoderUsagePlugin = async (input, options = {}) => {
             '# Qoder 网页登录',
             '',
             `- 结果：已登录（Cookie ${reused ? '复用已保存的会话' : `由 ${result.browser || '浏览器'} 抓取`}）`,
+            `- 站点：${result.site?.base || ''}（记账为 ${result.site?.agent || 'qoder'}）`,
             `- 保存位置：${WEB_COOKIE_FILE}`,
             `- 回填窗口：最近 ${days} 天`,
             `- 历史记录：${result.记录数} 条${result.apiTotal ? `（接口总数 ${result.apiTotal}${result.truncated ? '，本次被分页上限截断' : ''}）` : ''}`,
@@ -2701,6 +2888,8 @@ export const QoderUsagePlugin = async (input, options = {}) => {
 export const _qoderUsage = {
   DEFAULT_PRICE_PER_CREDIT,
   MODEL_LABEL,
+  MODEL_LABEL_SCHEDULE,
+  modelLabel,
   normalizeConfig,
   localDirsOf,
   scanLocalUsage,
@@ -2715,6 +2904,8 @@ export const _qoderUsage = {
   webHistoryRecords,
   tryResolveCookie,
   verifyWebCookie,
+  qoderSiteOf,
+  qoderAccountSites,
   modelMultiplier,
   MULTIPLIER_SCHEDULE,
   WEB_COOKIE_FILE,

@@ -118,8 +118,8 @@ if (args.json) {
     [
       data.imported?.error
         ? `写入 Magpie 用量失败：${data.imported.error}`
-        : data.imported?.imported || data.imported?.updated
-          ? `已写入 ${data.imported.imported} 条、修正 ${data.imported.updated || 0} 条到 ${data.imported.log}`
+        : data.imported?.imported || data.imported?.updated || data.imported?.relabeled
+          ? `已写入 ${data.imported.imported} 条、修正 ${data.imported.updated || 0} 条、改模型名 ${data.imported.relabeled || 0} 条到 ${data.imported.log}`
           : `Magpie 用量已是最新（跳过 ${data.imported?.skipped || 0} 条）`,
       data.imported?.migrated ? `已把 ${data.imported.migrated} 条旧的 reported 记录改为普通本地记录` : '',
       `时间范围：${data.overview?.开始时间 || '-'} ~ ${data.overview?.结束时间 || '-'}`,

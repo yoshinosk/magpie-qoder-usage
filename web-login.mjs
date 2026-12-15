@@ -365,7 +365,7 @@ export async function captureWebCookie({
         const ok = await verify(cookie);
         if (!ok) continue;
       }
-      saveWebCookie(cookie);
+      saveWebCookie(cookie, siteOfUrl(url));
       killBrowser(proc);
       onPhase?.('verified');
       return { cookie, browser: found.name, saved: WEB_COOKIE_FILE };
@@ -388,10 +388,50 @@ export async function captureWebCookie({
   );
 }
 
-export function saveWebCookie(cookie) {
+// The saved cookie belongs to exactly one site: a qoder.com session reads
+// nothing on qoder.com.cn and the other way round. Remembering which one it
+// was keeps the next run from chasing the wrong host first.
+export const WEB_SITE_FILE = path.join(WEB_DIR, 'cookie-site.txt');
+const SITES = {
+  'https://qoder.com.cn': 'cn',
+  'https://qoder.com': 'intl',
+};
+
+export function siteOfUrl(url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    if (host.endsWith('qoder.com.cn')) return 'cn';
+    if (host.endsWith('qoder.com')) return 'intl';
+  } catch {
+    // fall through: unknown site stays unset
+  }
+  return '';
+}
+
+export function saveWebCookie(cookie, site = '') {
   fs.mkdirSync(WEB_DIR, { recursive: true, mode: 0o700 });
   fs.writeFileSync(WEB_COOKIE_FILE, cookie.trim() + '\n', { mode: 0o600 });
+  try {
+    if (SITES[`https://${site}`] || Object.values(SITES).includes(site)) {
+      fs.writeFileSync(WEB_SITE_FILE, `${SITES[`https://${site}`] || site}\n`, { mode: 0o600 });
+    } else if (site) {
+      fs.writeFileSync(WEB_SITE_FILE, `${site}\n`, { mode: 0o600 });
+    } else {
+      fs.rmSync(WEB_SITE_FILE, { force: true });
+    }
+  } catch {
+    // A missing site file only costs one probe against the other host.
+  }
   return WEB_COOKIE_FILE;
+}
+
+export function readWebSite() {
+  try {
+    const site = fs.readFileSync(WEB_SITE_FILE, 'utf8').trim();
+    return site === 'cn' || site === 'intl' ? site : '';
+  } catch {
+    return '';
+  }
 }
 
 export function readWebCookie() {
@@ -405,6 +445,7 @@ export function readWebCookie() {
 
 export function clearWebCookie() {
   try {
+    fs.rmSync(WEB_SITE_FILE, { force: true });
     fs.unlinkSync(WEB_COOKIE_FILE);
     return true;
   } catch {
@@ -412,4 +453,12 @@ export function clearWebCookie() {
   }
 }
 
-export const _webLogin = { findBrowser, captureWebCookie, saveWebCookie, readWebCookie, clearWebCookie };
+export const _webLogin = {
+  findBrowser,
+  captureWebCookie,
+  saveWebCookie,
+  readWebCookie,
+  readWebSite,
+  siteOfUrl,
+  clearWebCookie,
+};
